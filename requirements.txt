@@ -1,0 +1,29 @@
+# Exact versions of the environment the reported results were produced on
+# (Python 3.10.19, CUDA 12.8, NVIDIA driver 580.95.05, RTX A6000 48GB).
+#
+# Install torch FIRST and from the cu128 index, then this file:
+#
+#   pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt
+#
+# flash-attn is deliberately not listed here: it builds against the installed torch, so
+# it must come last and with build isolation off. See README "Setup".
+
+transformers==4.57.3
+triton==3.6.0
+datasets==2.21.0
+accelerate==1.12.0
+tokenizers==0.22.1
+safetensors==0.7.0
+huggingface-hub==0.36.2
+sentencepiece==0.2.1
+
+numpy==2.2.6
+pandas==2.3.3
+scipy==1.15.3
+sympy==1.14.0
+matplotlib==3.10.8
+
+tqdm==4.67.1
+pyyaml==6.0.3
+fire==0.6.0

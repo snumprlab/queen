@@ -1,0 +1,20 @@
+# Conda environment matching the machine the reported results came from.
+#
+#   conda env create -f environment.yml
+#   conda activate queen
+#   pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt
+#   pip install flash-attn==2.7.4.post1 --no-build-isolation
+#
+# torch and flash-attn are installed by pip afterwards rather than listed here: the
+# wheel has to match the CUDA build (cu128), and flash-attn compiles against the torch
+# that is already present, so it cannot be resolved in the same pass.
+#
+# This file creates a NEW environment. It does not modify an existing one.
+name: queen
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10.19
+  - pip
+  - git

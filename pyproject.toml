@@ -1,0 +1,28 @@
+# Metadata only. QueEn is NOT meant to be pip-installed: the entrypoints under
+# scripts/ set up sys.path themselves so that nothing in the Python environment is
+# modified and no other project's `kvpress` is shadowed. This file exists so tools can
+# read the project metadata and so the dependency set is documented in one place.
+#
+# Every dependency below is already present in a standard kvpress environment.
+[project]
+name = "queen"
+version = "0.1.0"
+description = "QueEn: query enrichment for KV cache eviction in long reasoning"
+requires-python = ">=3.10"
+readme = "README.md"
+dependencies = [
+    "torch>=2.3.1",
+    "transformers>=4.56.0",
+    "triton",
+    "datasets>=2.21.0",
+    "pandas>=2.2.2",
+    "numpy>=2.0.0",
+    "sympy>=1.13",      # MATH-500 / AIME answer equivalence
+    "tqdm",
+    "pyyaml>=6.0",
+    "fire>=0.6.0",
+    "kvpress==0.5.4",   # vendored under third_party/kvpress; not installed
+]
+
+[project.optional-dependencies]
+flash = ["flash-attn>=2.5.8"]   # required by the varlen attention path

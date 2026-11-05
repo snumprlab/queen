@@ -1,0 +1,8 @@
+# Budget grids for the accuracy-vs-budget curves, per benchmark.
+# `target_size` is the per-head budget; total KV = target_size x kv_heads x layers.
+# MATH500 uses a much smaller grid: its answers are short, so it stays accurate at
+# budgets where AIME and LiveCodeBench have already collapsed.
+budgets:
+  aime25:  [512, 1024, 2048, 3072]
+  math500: [64, 128, 256, 512]
+  lcb:     [512, 1024, 2048, 3072]

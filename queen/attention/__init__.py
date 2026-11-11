@@ -10,26 +10,12 @@ per-head lengths; `restore_model_attention` puts the originals back.
 Vendored from the kvpress fork this work was developed on; upstream kvpress has no
 equivalent. No kvpress-internal imports (only torch/transformers).
 """
-from queen.attention.varlen_patch import (
-    create_varlen_attention_forward,
-    patch_model_attention,
-    restore_model_attention,
-)
-from queen.attention.varlen_patch_batch import (
-    patch_model_attention_batch,
-    restore_model_attention_batch,
-)
-from queen.attention.dd_attention import (
-    patch_model_attention_dd,
-    restore_model_attention_dd,
-)
+
+from queen.attention.buffered_attention import patch_model_attention_buffered
+from queen.attention.varlen_patch import patch_model_attention, restore_model_attention
 
 __all__ = [
-    "create_varlen_attention_forward",
     "patch_model_attention",
     "restore_model_attention",
-    "patch_model_attention_batch",
-    "restore_model_attention_batch",
-    "patch_model_attention_dd",
-    "restore_model_attention_dd",
+    "patch_model_attention_buffered",
 ]

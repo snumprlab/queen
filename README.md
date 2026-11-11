@@ -80,9 +80,9 @@ Then download this repository and run every command below from its root.
 | triton | 3.6.0 |
 | flash-attn | 2.7.4.post1 |
 
-`requirements.txt` pins every other package to the version actually used;
-`environment.yml` creates the conda environment. Both describe a **new** environment —
-neither touches an existing one.
+`requirements.txt` pins every other package to the version actually used, except triton:
+a new install gets 3.5.1, the version torch 2.9.1 requires. `environment.yml` creates the
+conda environment. Both describe a **new** environment — neither touches an existing one.
 
 Two of these matter beyond bookkeeping:
 
@@ -131,8 +131,17 @@ result = generate(model, tokenizer, tokens, press,
 
 ## Benchmarks
 
-AIME 2025 and MATH500 are downloaded from HuggingFace on first run. LiveCodeBench v5
-ships with the repository, since its records embed the test cases the scorer executes.
+AIME 2025 and MATH500 are downloaded from HuggingFace on first run. The LiveCodeBench v5
+prompts ship with the repository; its test cases (279 files, 3.7 GB) do not. Fetch them
+once before scoring:
+
+```bash
+python scripts/prepare_lcb_tests.py
+```
+
+They go to `queen/evaluation/lcb/test_cases/`. To keep them elsewhere, pass `--out DIR`
+and set `LIVECODEBENCH_TESTS=DIR` when scoring.
+
 Per-benchmark settings below are applied automatically; override them only for ablations.
 
 | Benchmark | Problems | Draws | Max new tokens | Metric |
@@ -213,7 +222,7 @@ queen/
     attention/          varlen FlashAttention path for that cache
     kernels/            Triton scoring kernels
     evaluation/         datasets, metrics, runner, bundled LCB scorer
-scripts/                run.py, dispatch.py, score.py, experiments/
+scripts/                run.py, dispatch.py, score.py, prepare_lcb_tests.py, experiments/
 third_party/kvpress/    pinned kvpress 0.5.4 (import source, never installed)
 ```
 

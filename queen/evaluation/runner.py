@@ -11,6 +11,7 @@ One `RunConfig` covers all three benchmarks and both methods. Results land in
 Predictions are appended immediately, so an interrupted run keeps everything finished so
 far and `--resume` will pick up from there.
 """
+
 from __future__ import annotations
 
 import gc
@@ -29,16 +30,10 @@ from queen.evaluation import datasets as ds
 from queen.evaluation import metrics as mt
 from queen.runtime import METHODS, GenerationConfig, build_press, generate
 
-
-# Per-benchmark settings from the paper's experimental protocol. A RunConfig field left
-# at 0 picks up the entry for the chosen benchmark.
-#
-# `refinement_recent_tokens` is 32 for every benchmark: the refinement input is truncated
-# to the refinement window (E=32), so larger values have no effect.
 BENCHMARK_DEFAULTS = {
-    "aime25":  {"max_new_tokens": 32000, "refinement_recent_tokens": 32, "n_samples_per_problem": 8},
+    "aime25": {"max_new_tokens": 32000, "refinement_recent_tokens": 32, "n_samples_per_problem": 8},
     "math500": {"max_new_tokens": 16000, "refinement_recent_tokens": 32, "n_samples_per_problem": 1},
-    "lcb":     {"max_new_tokens": 16000, "refinement_recent_tokens": 32, "n_samples_per_problem": 1},
+    "lcb": {"max_new_tokens": 16000, "refinement_recent_tokens": 32, "n_samples_per_problem": 1},
 }
 
 
@@ -54,40 +49,25 @@ class RunConfig:
     model: str = "Qwen/Qwen3-8B"
     device: str = "cuda:0"
 
-    # Compression budget
     target_size: int = 2048
-    """Per-head token budget. This is the KV budget the paper reports; total KV is
-    target_size x num_kv_heads x num_layers."""
     compression_interval: int = 256
-    """Decoded tokens between successive re-compressions."""
 
-    # QueEn hyper-parameters. The method has exactly two: E and S.
     refinement_size: int = 32
-    """Refinement length E: the observation-window tokens that query refinement re-forwards."""
     window_reuse_size: int = 8
-    """Pool size S: how many past-cycle query sets window-query reuse keeps per layer."""
     refinement_recent_tokens: int = 0
-    """Recent decoded tokens offered to the press as probe source. 0 = the refinement window
-    (32). Larger values are truncated to the refinement window when the probe is built."""
 
-    # Generation
     max_new_tokens: int = 0
-    """0 = paper default (32K for AIME, 16K for MATH500/LCB)."""
     temperature: float = 0.6
     top_p: float = 0.95
     top_k: int = 20
     n_samples_per_problem: int = 0
-    """Generations per problem. 0 = paper default (8 for AIME, 1 otherwise)."""
 
-    # Sample selection
     num_samples: int = 0
-    """0 = the whole benchmark."""
     start_sample: int = 0
     sample_ids: str = ""
     shard_id: int = 0
     num_shards: int = 1
 
-    # Bookkeeping
     seed: int = 42
     output_dir: str = "results"
     run_id: str = ""
@@ -139,15 +119,10 @@ def run(cfg: RunConfig) -> Dict[str, Any]:
         json.dump(asdict(cfg), fh, indent=2)
     print(f"[queen] output: {out_dir}", flush=True)
 
-    samples = ds.load_samples(cfg.benchmark,
-                              data_path=Path(cfg.data_path) if cfg.data_path else None)
-    samples = ds.select(samples, num_samples=cfg.num_samples,
-                        start=cfg.start_sample, sample_ids=cfg.sample_ids)
+    samples = ds.load_samples(cfg.benchmark, data_path=Path(cfg.data_path) if cfg.data_path else None)
+    samples = ds.select(samples, num_samples=cfg.num_samples, start=cfg.start_sample, sample_ids=cfg.sample_ids)
     samples = _shard(samples, cfg.shard_id, cfg.num_shards)
 
-    # AIME is 30 problems, so a single draw per problem has very wide error bars; the
-    # paper averages the pass rate over 8 draws. Draws are the inner loop so that an
-    # interrupted run still covers every problem at least once.
     jobs = [(s, draw) for s in samples for draw in range(cfg.n_samples_per_problem)]
 
     done: Dict[Any, Dict[str, Any]] = {}
@@ -155,13 +130,18 @@ def run(cfg: RunConfig) -> Dict[str, Any]:
         done = {(r["index"], r.get("sample_idx", 0)): r for r in mt.load_records(pred_path)}
         print(f"[queen] resuming: {len(done)} of {len(jobs)} already done", flush=True)
     todo = [(s, d) for s, d in jobs if (s.index, d) not in done]
-    print(f"[queen] {cfg.benchmark} | {cfg.method} | {cfg.budget_tag} | "
-          f"{len(samples)} problem(s) x {cfg.n_samples_per_problem} draw(s) = "
-          f"{len(todo)} generation(s) to run", flush=True)
+    print(
+        f"[queen] {cfg.benchmark} | {cfg.method} | {cfg.budget_tag} | "
+        f"{len(samples)} problem(s) x {cfg.n_samples_per_problem} draw(s) = "
+        f"{len(todo)} generation(s) to run",
+        flush=True,
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.model)
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.model, dtype="auto", attn_implementation="flash_attention_2",
+        cfg.model,
+        dtype="auto",
+        attn_implementation="flash_attention_2",
     ).to(cfg.device)
     model.eval()
 
@@ -173,9 +153,6 @@ def run(cfg: RunConfig) -> Dict[str, Any]:
     )
 
     for sample, draw in tqdm(todo, desc=f"{cfg.benchmark}/{cfg.method}"):
-        # A fresh press per generation: it holds per-sequence state (question-query cache,
-        # window-query pool, cache snapshots). Reusing one leaks GPU memory and, worse, would let
-        # one problem's queries score another's keys.
         press = build_press(
             cfg.method,
             refinement_recent_tokens=cfg.refinement_recent_tokens,
@@ -187,7 +164,10 @@ def run(cfg: RunConfig) -> Dict[str, Any]:
 
         t0 = time.perf_counter()
         result = generate(
-            model, tokenizer, tokens, press,
+            model,
+            tokenizer,
+            tokens,
+            press,
             target_size=cfg.target_size,
             compression_interval=cfg.compression_interval,
             cfg=gen_cfg,
@@ -214,7 +194,6 @@ def run(cfg: RunConfig) -> Dict[str, Any]:
         done[(sample.index, draw)] = record
 
         if cfg.benchmark != "lcb":
-            # Cheap to recompute, and makes a killed run still report something useful.
             with open(out_dir / "metrics.json", "w") as fh:
                 json.dump(mt.score_math(list(done.values())), fh, indent=2)
 

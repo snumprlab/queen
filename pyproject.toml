@@ -21,6 +21,7 @@ dependencies = [
     "tqdm",
     "pyyaml>=6.0",
     "fire>=0.6.0",
+    "cachetools",
     "kvpress==0.5.4",   # vendored under third_party/kvpress; not installed
 ]
 

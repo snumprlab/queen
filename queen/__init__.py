@@ -25,6 +25,7 @@ Attributes are resolved lazily (PEP 562). Importing this package must NOT pull i
 `kvpress`, because `queen._bootstrap` has to be able to pin which `kvpress` gets
 imported *before* anything imports it.
 """
+
 from typing import TYPE_CHECKING
 
 __version__ = "0.1.0"
@@ -55,10 +56,4 @@ def __dir__():
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers / IDEs only
     from queen.press import QueEnPress
-    from queen.runtime import (
-        METHODS,
-        GenerationConfig,
-        GenerationResult,
-        build_press,
-        generate,
-    )
+    from queen.runtime import METHODS, GenerationConfig, GenerationResult, build_press, generate

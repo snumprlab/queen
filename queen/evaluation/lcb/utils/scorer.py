@@ -1,23 +1,30 @@
 from pathlib import Path
-from collections import defaultdict
-from datetime import datetime
 
 import os
 import hashlib
 import json
-import logging
 import multiprocessing
 from multiprocessing.pool import ThreadPool
 import numpy as np
 from statistics import mean
 from tqdm import tqdm
-import copy
 
-from .compute_code_generation_metrics import _temp_run
+from .testing_util import run_test
 
-# Default: test_cases/ in the parent eval folder (livecodebench_eval/test_cases)
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+# Default: queen/evaluation/lcb/test_cases (scripts/prepare_lcb_tests.py writes there)
 _DEFAULT_TESTS = str(Path(__file__).resolve().parent.parent / "test_cases")
 LIVECODEBENCH_TESTS = os.getenv("LIVECODEBENCH_TESTS", _DEFAULT_TESTS)
+
+
+# borrowed and extended from
+# https://github.com/Naman-ntc/codescratch/blob/main/evaluation/bigcode-evaluation-harness/lm_eval/tasks/custom_metrics/apps_custom_metrics/utils.py
+def _temp_run(sample, generation, debug, result, metadata_list, timeout):
+    res, metadata = run_test(sample, test=generation, debug=debug, timeout=timeout)
+    result.append(res)
+    metadata_list.append(metadata)
+
 
 def _extract_code(text: str) -> str:
     outputlines = text.split("\n")
@@ -80,6 +87,10 @@ def check_correctness(tests: dict, generation: str, timeout: int = 30, debug: bo
     inside `run_test`"""
 
     tests_path = Path(LIVECODEBENCH_TESTS) / tests['fname']
+    if not tests_path.exists():
+        raise FileNotFoundError(
+            f"{tests_path} not found. Run `python scripts/prepare_lcb_tests.py` once, or point "
+            f"LIVECODEBENCH_TESTS at an existing test-case directory.")
     with open(tests_path, "r") as f:
         sample = json.load(f)
 

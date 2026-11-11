@@ -16,6 +16,7 @@ Every entrypoint under `scripts/` calls this before importing `queen`. If you im
 
     PYTHONPATH=/path/to/QueEn/third_party/kvpress:/path/to/QueEn python your_script.py
 """
+
 from __future__ import annotations
 
 import sys

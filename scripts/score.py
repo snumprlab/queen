@@ -7,6 +7,7 @@ Writes `metrics.json` next to the predictions (and `scored.jsonl` for LiveCodeBe
 Scoring LiveCodeBench executes model-generated code — run it somewhere you are willing
 to execute untrusted code.
 """
+
 import json
 import sys
 from pathlib import Path

@@ -37,28 +37,28 @@ LIFECYCLE (as driven by `queen.runtime.generate`)
     ... decode ...
     cache = press.recompress_cache_sparse(model, cache, tokenizer, query_text, recent)
 """
+
+import logging
 import math
+import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import List, Optional
 
 import torch
 import torch.nn.functional as F
+from kvpress.presses.base_press import BasePress
 from torch import nn
 from transformers import AutoTokenizer, DynamicCache, PreTrainedModel, PreTrainedTokenizer
+from transformers.models.llama.modeling_llama import rotate_half
 
-from queen.cache import EvictCache, EvictCacheBatch
-from kvpress.presses.base_press import BasePress
+from queen.cache import EvictCache
+from queen.kernels import fused_varlen_score_argmax, warmup_fused_kernels
+
+logger = logging.getLogger(__name__)
 
 KEEP_VAL = 2.0
-"""Score marking a token as unconditionally retained (the attention sinks). Kept out
-of the penalty and above every real attention score."""
-
-
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    """RoPE helper (identical to transformers' `rotate_half`)."""
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat((-x2, x1), dim=-1)
 
 
 def _prerope_query_states(module: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -81,41 +81,21 @@ def _prerope_query_states(module: nn.Module, hidden_states: torch.Tensor) -> tor
 class QueEnPress(BasePress):
     """Question- and window-query reuse (diversity selection) + same-position re-RoPE + single-KV restriction."""
 
-    # ── Budget ────────────────────────────────────────────────────────────
     compression_ratio: float = 0.0
-    """Fraction evicted. MUST be 0.0 while the prefill runs inside `with press(model)`
-    (a non-zero init ratio perturbs prefill state); the driver sets the real ratio just
-    before the first compression."""
 
     target_tokens_per_head: int = 0
-    """Per-head token budget. >0 overrides `compression_ratio` (used from the first
-    recompression onward, where the driver pins an exact budget)."""
 
     min_seq_length: int = 256
-    """Sequences shorter than this are not compressed."""
 
-    # ── Always-keep region ────────────────────────────────────────────────
     n_sink: int = 4
-    """Attention-sink tokens at the start of the cache; never evicted."""
 
-    # ── Query enrichment ──────────────────────────────────────────────────
     refinement_recent_tokens: int = 32
-    """How many recently decoded token ids the caller slices off and hands back as the
-    refinement source. Capped by `refinement_size` when the refinement pass is built, so a
-    value above the refinement window has no effect."""
     refinement_size: int = 32
-    """Refinement length E: tokens per refinement pass (the recent-N window)."""
     window_reuse_size: int = 8
-    """Window-query pool size S."""
 
-    # ── Single-KV restriction (claim-group penalty) ───────────────────────
     keep_threshold: float = 1.5
-    """Scores >= this are KEEP-marked and are never demoted."""
 
-    # ==================================================================
-    # Query offload
-    # ==================================================================
-    def _park(self, tensor):
+    def _offload(self, tensor):
         """Move a cross-cycle query tensor to pinned host memory (batch-scalable reuse
         scheduling): the pools are needed only every `compression_interval` tokens."""
         if tensor.device.type == "cpu":
@@ -124,15 +104,12 @@ class QueEnPress(BasePress):
         host.copy_(tensor, non_blocking=True)
         return host
 
-    def _stage(self, tensor, device):
+    def _fetch(self, tensor, device):
         """Bring a parked tensor back for the duration of one layer's scoring."""
         if tensor is None or tensor.device == device:
             return tensor
         return tensor.to(device, non_blocking=True)
 
-    # ==================================================================
-    # Lifecycle
-    # ==================================================================
     def __post_init__(self):
         assert 0 <= self.compression_ratio < 1, "Compression ratio must be in [0, 1)"
         self._reset_internal_parameters()
@@ -154,10 +131,10 @@ class QueEnPress(BasePress):
 
     def _reset_qcache(self):
         """Per-compression query state: the question-query cache and the window-query pool."""
-        self._question_queries = {}     # layer -> [bsz, num_heads, n_seed, head_dim] pre-RoPE
-        self._window_queries = {}   # layer -> [depth, bsz, num_heads, rolling, head_dim]
-        self._window_queries_count = {}       # layer -> valid entries
-        self._window_queries_idx = {}         # layer -> next FIFO slot
+        self._question_queries = {}
+        self._window_queries = {}
+        self._window_queries_count = {}
+        self._window_queries_idx = {}
         self._refinement_ids_override = None
 
     @contextmanager
@@ -170,49 +147,42 @@ class QueEnPress(BasePress):
         compression hooks. On exit it clears per-sample scoring state.
         """
         if self.compression_ratio > 0:
-            print("[QueEn] WARNING: entering the prefill context with "
-                  f"compression_ratio={self.compression_ratio} (expected 0.0). "
-                  "No prefill-time compression is performed.", flush=True)
+            logger.warning(
+                f"Entering the prefill context with compression_ratio={self.compression_ratio} (expected 0.0). "
+                "No prefill-time compression is performed."
+            )
         try:
             yield
         finally:
             self._reset_internal_parameters()
 
-    # ==================================================================
-    # Probe construction
-    # ==================================================================
     def _extract_question_only(self, query_text: str) -> str:
         """Strip system prompt / role markers, keeping only the user's question."""
-        import re
-
         idx = query_text.find("Question:")
         if idx >= 0:
             return query_text[idx:].strip()
 
         extracted = None
-        # Qwen/ChatML
-        m = re.search(r'<\|im_start\|>user\n(.*?)(?:<\|im_end\|>|$)', query_text, re.DOTALL)
+        m = re.search(r"<\|im_start\|>user\n(.*?)(?:<\|im_end\|>|$)", query_text, re.DOTALL)
         if m:
             extracted = m.group(1).strip()
-        # Llama [INST] ... [/INST]
         if not extracted:
-            m = re.search(r'\[INST\](?:\s*<<SYS>>.*?<</SYS>>\s*)?(.*?)\[/INST\]', query_text, re.DOTALL)
+            m = re.search(r"\[INST\](?:\s*<<SYS>>.*?<</SYS>>\s*)?(.*?)\[/INST\]", query_text, re.DOTALL)
             if m:
                 extracted = m.group(1).strip()
-        # Generic "user\n ... \nassistant"
         if not extracted:
-            m = re.search(r'(?:^|\n)user\n(.*?)(?:\nassistant|\n<\|assistant\|>|$)',
-                          query_text, re.DOTALL | re.IGNORECASE)
+            m = re.search(
+                r"(?:^|\n)user\n(.*?)(?:\nassistant|\n<\|assistant\|>|$)", query_text, re.DOTALL | re.IGNORECASE
+            )
             if m:
                 extracted = m.group(1).strip()
-        # Fallback: content after the last user marker
         if not extracted:
-            for marker in ['\nuser\n', '<|user|>', '[INST]', '<|im_start|>user']:
+            for marker in ["\nuser\n", "<|user|>", "[INST]", "<|im_start|>user"]:
                 if marker.lower() in query_text.lower():
                     parts = re.split(re.escape(marker), query_text, flags=re.IGNORECASE)
                     if len(parts) > 1:
                         content = parts[-1]
-                        for end in ['\nassistant', '<|assistant|>', '[/INST]', '<|im_end|>']:
+                        for end in ["\nassistant", "<|assistant|>", "[/INST]", "<|im_end|>"]:
                             if end.lower() in content.lower():
                                 content = re.split(re.escape(end), content, flags=re.IGNORECASE)[0]
                         extracted = content.strip()
@@ -227,8 +197,12 @@ class QueEnPress(BasePress):
         (all sequences share it) or as a list of length `bsz` (one per sequence). A list
         of token-id lists is recognised by its nesting.
         """
-        if isinstance(value, (list, tuple)) and len(value) == bsz and bsz > 1 \
-                and all(isinstance(v, (list, tuple, str)) or v is None for v in value):
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) == bsz
+            and bsz > 1
+            and all(isinstance(v, (list, tuple, str)) or v is None for v in value)
+        ):
             return list(value)
         return [value] * bsz
 
@@ -272,18 +246,15 @@ class QueEnPress(BasePress):
                 ids = tokenizer.encode(recent_texts[b], add_special_tokens=False)
             recent_per_seq.append(ids[-cap:] if len(ids) > cap else ids)
 
-        # (1) refinement pass — question Q already cached
         if self._question_queries and all(len(r) > 0 for r in recent_per_seq):
             k = min(len(r) for r in recent_per_seq)
-            rows = [r[-k:] for r in recent_per_seq]          # right-aligned: keep the newest
+            rows = [r[-k:] for r in recent_per_seq]
             return [torch.tensor(rows, dtype=torch.long)]
 
         questions = [self._extract_question_only(q or "") for q in query_texts]
 
-        # (2) first compression — question + recent window, raw ids
         if all(questions):
-            rows = [tokenizer.encode(questions[b], add_special_tokens=False) + recent_per_seq[b]
-                    for b in range(bsz)]
+            rows = [tokenizer.encode(questions[b], add_special_tokens=False) + recent_per_seq[b] for b in range(bsz)]
             lens = {len(r) for r in rows}
             if len(lens) > 1:
                 raise ValueError(
@@ -295,9 +266,6 @@ class QueEnPress(BasePress):
 
         raise ValueError("no question text to build the first refinement input from")
 
-    # ==================================================================
-    # Question-query reuse: capture the question Q from the FIRST compression's refinement forward
-    # ==================================================================
     def capture_question_query_hooks(self, model: PreTrainedModel):
         """Install q_norm/q_proj hooks so the first compression's refinement forward yields
         the pre-RoPE prompt queries (the question-query seed). Call right before
@@ -307,12 +275,8 @@ class QueEnPress(BasePress):
 
         def _mk(li):
             def _h(m, i, o):
-                # Park immediately instead of holding every layer on the device until
-                # `finalize_question_queries`. The captured tensor is [B, prompt_len, H*D], so
-                # keeping all layers costs n_layers x that -- 151 MB per batch element at
-                # prefill 512 on Qwen3-8B, which lands squarely inside the peak that
-                # decides the max batch.
-                self._question_queries_captured[li] = self._park(o.detach())
+                self._question_queries_captured[li] = self._offload(o.detach())
+
             return _h
 
         for li, layer in enumerate(model.model.layers):
@@ -339,9 +303,7 @@ class QueEnPress(BasePress):
         q_only = 0
         device = next(model.parameters()).device
         for li, o in getattr(self, "_question_queries_captured", {}).items():
-            # Staged back one layer at a time: the split below needs the device, but only
-            # this layer has to be resident while it happens.
-            o = self._stage(o, device)
+            o = self._fetch(o, device)
             if o.dim() == 4:
                 q = o if o.shape[1] == num_heads else o.transpose(1, 2)
             elif o.dim() == 3:
@@ -350,39 +312,28 @@ class QueEnPress(BasePress):
             else:
                 continue
             q_only = q.shape[2] - rolling if q.shape[2] > rolling else q.shape[2]
-            self._question_queries[li] = self._park(q[:, :, :q_only, :].detach().contiguous())
+            self._question_queries[li] = self._offload(q[:, :, :q_only, :].detach().contiguous())
             if q.shape[2] >= rolling:
                 new_q = q[:, :, -rolling:, :].detach()
                 bsz = new_q.shape[0]
-                rb = torch.zeros(depth, bsz, num_heads, rolling, head_dim,
-                                 device=new_q.device, dtype=new_q.dtype)
-                rb[0] = new_q
-                self._window_queries[li] = self._park(rb)
+                pool = torch.zeros(depth, bsz, num_heads, rolling, head_dim, device=new_q.device, dtype=new_q.dtype)
+                pool[0] = new_q
+                self._window_queries[li] = self._offload(pool)
                 self._window_queries_count[li] = 1
                 self._window_queries_idx[li] = 1
             del o, q
             nseed += 1
         self._question_queries_captured = {}
-        print(f"[QueEn] window-query pool seeded from FIRST-compression probe: {nseed} layers "
-              f"(q_only={q_only if nseed else 0}, ring[0]=recent-32); "
-              f"recompressions use recent-32 only", flush=True)
-        # Triton JIT warmup: pay the ~1s compile here (once) instead of on the first
-        # recompression event.
+        logger.info(f"Window-query pool seeded from the first compression: {nseed} layers")
         if not getattr(self, "_score_kernels_warm", False):
             try:
-                from queen.kernels.score_argmax import warmup_fused_kernels
-                import time as _t
-                _t0 = _t.perf_counter()
+                start = time.perf_counter()
                 warmup_fused_kernels(model.device)
-                print(f"[QueEn] Triton scoring kernels warmed in {(_t.perf_counter()-_t0)*1000:.0f}ms "
-                      f"(one-time, off the recompression path)", flush=True)
+                logger.info(f"Triton scoring kernels warmed in {(time.perf_counter() - start) * 1000:.0f}ms")
             except Exception as e:
-                print(f"[QueEn] kernel warmup skipped: {e}", flush=True)
+                logger.warning(f"Kernel warmup skipped: {e}")
             self._score_kernels_warm = True
 
-    # ==================================================================
-    # FIRST COMPRESSION — dense scoring on a DynamicCache → EvictCache
-    # ==================================================================
     def compress_cache_headwise(
         self,
         model: PreTrainedModel,
@@ -390,24 +341,21 @@ class QueEnPress(BasePress):
         tokenizer: Optional[PreTrainedTokenizer] = None,
         query_text: Optional[str] = None,
         recent_tokens_text: Optional[str] = None,
-    ) -> EvictCacheBatch:
+    ) -> EvictCache:
         """Score the full prompt cache once and convert it to a pruned cache.
 
         This is the only forward that sees the whole prompt; `capture_question_query_hooks` /
         `finalize_question_queries` around this call turn it into the question-query seed.
         """
         self._reset_qcache()
-        valid_mask = self.score_and_get_valid_mask(
-            model, cache, tokenizer, query_text, recent_tokens_text)
+        valid_mask = self.score_and_get_valid_mask(model, cache, tokenizer, query_text, recent_tokens_text)
 
-        # Free score tensors before allocating the EvictCache (peak memory).
         self.score_val = None
         self.causal_mask_score = None
         torch.cuda.empty_cache()
 
-        evict_cache = EvictCacheBatch.from_dynamic_cache(cache, model, n_sink=self.n_sink)
-        ctx_len = valid_mask.shape[-1] - self.n_sink
-        evict_cache.set_valid_mask(valid_mask[..., self.n_sink:], ctx_len)   # sinks always kept
+        evict_cache = EvictCache.from_dynamic_cache(cache, model, n_sink=self.n_sink)
+        evict_cache.set_valid_mask(valid_mask[..., self.n_sink :])
         evict_cache.prune()
         return evict_cache
 
@@ -432,7 +380,8 @@ class QueEnPress(BasePress):
         if ctx_len < self.min_seq_length:
             return torch.ones(
                 (model.config.num_hidden_layers, bsz, model.config.num_key_value_heads, ctx_len),
-                dtype=torch.bool, device=model.device,
+                dtype=torch.bool,
+                device=model.device,
             )
 
         self.context_length = ctx_len
@@ -442,21 +391,21 @@ class QueEnPress(BasePress):
 
         self.score_val = torch.zeros(
             (model.config.num_hidden_layers, bsz, model.config.num_key_value_heads, ctx_len),
-            dtype=model.dtype, device=model.device,
+            dtype=model.dtype,
+            device=model.device,
         )
         self.score_val[..., : self.n_sink] = KEEP_VAL
 
-        refinement_ids_list = self._build_refinement_ids(
-            tokenizer, query_text, recent_tokens_text, bsz=bsz)
+        refinement_ids_list = self._build_refinement_ids(tokenizer, query_text, recent_tokens_text, bsz=bsz)
         if not refinement_ids_list:
-            print("[QueEn] WARNING: no refinement input built; keeping everything", flush=True)
+            logger.warning("No refinement input built; keeping everything")
             return torch.ones_like(self.score_val, dtype=torch.bool)
         for i, refinement_ids in enumerate(refinement_ids_list):
-            print(f"[QueEn] Dense refinement {i+1}: shape={tuple(refinement_ids.shape)}", flush=True)
+            logger.info(f"Dense refinement {i + 1}: shape={tuple(refinement_ids.shape)}")
 
         hooks = []
         for layer in model.model.layers:
-            if getattr(layer, "is_sliding", False):     # Gemma3 sliding layers are not compressed
+            if getattr(layer, "is_sliding", False):
                 continue
             layer.self_attn.rotary_emb = model.model.rotary_emb
             hooks.append(layer.self_attn.register_forward_hook(self.forward_hook_dense, with_kwargs=True))
@@ -465,32 +414,26 @@ class QueEnPress(BasePress):
         try:
             with torch.no_grad():
                 for refinement_ids in refinement_ids_list:
-                    model(input_ids=refinement_ids.to(model.device),
-                          past_key_values=cache, num_logits_to_keep=1)
+                    model(input_ids=refinement_ids.to(model.device), past_key_values=cache, num_logits_to_keep=1)
         finally:
             for h in hooks:
                 h.remove()
-            # Drop the probe's own K/V from the cache.
             for li in range(len(cache.layers)):
                 orig = original_cache_lens[li]
                 cache.layers[li].keys = cache.layers[li].keys[:, :, :orig].contiguous()
                 cache.layers[li].values = cache.layers[li].values[:, :, :orig].contiguous()
 
-        # Threshold PER SEQUENCE. A single threshold over the whole batch would let one
-        # sequence's score distribution decide what another sequence keeps — a batch of
-        # [hard, easy] would evict differently from [hard, hard]. The ranking still spans
-        # layers and heads (that is what makes the budget per-head adaptive); it just
-        # never spans the batch.
-        sv = self.score_val                                   # [n_layers, B, kv, ctx]
-        per_seq = sv.permute(1, 0, 2, 3).reshape(bsz, -1)     # [B, n_layers*kv*ctx]
+        score_val = self.score_val
+        per_seq = score_val.permute(1, 0, 2, 3).reshape(bsz, -1)
         n = max(int(per_seq.shape[1] * self.compression_ratio) - 1, 0)
-        thres = per_seq.sort(dim=1).values[:, n]              # [B]
-        valid_mask = sv > thres.view(1, bsz, 1, 1)
+        thres = per_seq.sort(dim=1).values[:, n]
+        valid_mask = score_val > thres.view(1, bsz, 1, 1)
         kept, total = int(valid_mask.sum().item()), valid_mask.numel()
         thr_txt = ", ".join(f"{t:.4f}" for t in thres.tolist()[:4])
-        print(f"[QueEn] Dense threshold per seq [{thr_txt}{'...' if bsz > 4 else ''}] "
-              f"(ratio={self.compression_ratio:.4f}) → "
-              f"retention {kept}/{total} ({kept/max(total,1):.2%})", flush=True)
+        logger.info(
+            f"Dense threshold per seq [{thr_txt}{'...' if bsz > 4 else ''}] "
+            f"(ratio={self.compression_ratio:.4f}), retention {kept}/{total} ({kept / max(total, 1):.2%})"
+        )
         return valid_mask
 
     def forward_hook_dense(self, module: nn.Module, inputs, kwargs: dict, output: list):
@@ -504,8 +447,7 @@ class QueEnPress(BasePress):
         return output
 
     def _make_causal_mask(self, attn_weights: torch.Tensor, window_size: int):
-        mask = torch.full((window_size, window_size), torch.finfo(attn_weights.dtype).min,
-                          device=attn_weights.device)
+        mask = torch.full((window_size, window_size), torch.finfo(attn_weights.dtype).min, device=attn_weights.device)
         cond = torch.arange(mask.size(-1), device=attn_weights.device)
         mask.masked_fill_(cond < (cond + 1).view(mask.size(-1), 1), 0)
         self.causal_mask_score = mask[None, None, None, :, :]
@@ -525,7 +467,7 @@ class QueEnPress(BasePress):
 
         queries = _prerope_query_states(module, hidden_states)
         cos, sin = kwargs["position_embeddings"]
-        queries = (queries * cos.unsqueeze(1)) + (_rotate_half(queries) * sin.unsqueeze(1))
+        queries = (queries * cos.unsqueeze(1)) + (rotate_half(queries) * sin.unsqueeze(1))
         queries = queries.view(bsz, num_heads_kv, num_kv_groups, q_len, head_dim)
 
         tgt_len = int(self.target_end - self.target_start)
@@ -533,18 +475,23 @@ class QueEnPress(BasePress):
             return keys[:, :, : self.context_length], values[:, :, : self.context_length]
 
         sink = min(self.n_sink, self.target_start)
-        keys_sub = torch.cat(
-            [keys[:, :, :sink], keys[:, :, self.target_start:self.target_end], keys[:, :, -q_len:]],
-            dim=2,
-        ).unsqueeze(2).transpose(-2, -1).contiguous()
+        keys_sub = (
+            torch.cat(
+                [keys[:, :, :sink], keys[:, :, self.target_start : self.target_end], keys[:, :, -q_len:]],
+                dim=2,
+            )
+            .unsqueeze(2)
+            .transpose(-2, -1)
+            .contiguous()
+        )
 
-        # The score matmul can OOM on very long probes; fall back to CPU (same result).
         try:
             attn_weights = torch.matmul(queries, keys_sub) / math.sqrt(head_dim)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
-            print(f"[QueEn] OOM in dense score matmul → CPU offload "
-                  f"(q={tuple(queries.shape)}, k={tuple(keys_sub.shape)})", flush=True)
+            logger.warning(
+                f"OOM in dense score matmul, falling back to CPU (q={tuple(queries.shape)}, k={tuple(keys_sub.shape)})"
+            )
             q_cpu, k_cpu = queries.detach().cpu(), keys_sub.detach().cpu()
             del queries, keys_sub
             torch.cuda.empty_cache()
@@ -553,33 +500,29 @@ class QueEnPress(BasePress):
 
         self._mask_causal(attn_weights, q_len)
         attn_weights = nn.functional.softmax(attn_weights, dim=-1)
-        attn_weights = attn_weights[..., sink:sink + tgt_len]
+        attn_weights = attn_weights[..., sink : sink + tgt_len]
 
-        scores = attn_weights.amax(dim=(-3, -2))          # [bsz, kv_heads, tgt_len]
+        scores = attn_weights.amax(dim=(-3, -2))
         if scores.dim() == 2:
             scores = scores.unsqueeze(0)
 
         layer_idx = int(module.layer_idx)
-        cur = self.score_val[layer_idx][..., self.target_start:self.target_end]
-        self.score_val[layer_idx][..., self.target_start:self.target_end] = torch.maximum(cur, scores)
+        cur = self.score_val[layer_idx][..., self.target_start : self.target_end]
+        self.score_val[layer_idx][..., self.target_start : self.target_end] = torch.maximum(cur, scores)
 
         return keys[:, :, : self.context_length], values[:, :, : self.context_length]
 
-    # ==================================================================
-    # RECOMPRESSION — sparse scoring directly on the flattened EvictCache
-    # ==================================================================
     def recompress_cache_sparse(
         self,
         model: PreTrainedModel,
-        cache: EvictCacheBatch,
+        cache: EvictCache,
         tokenizer: Optional[PreTrainedTokenizer] = None,
         query_text: Optional[str] = None,
         recent_tokens_text: Optional[str] = None,
-    ) -> EvictCacheBatch:
+    ) -> EvictCache:
         """Re-score and re-prune in place, without unflattening. The varlen attention
         patch stays active throughout. Returns the same cache instance."""
-        valid_mask = self.score_and_get_valid_mask_sparse(
-            model, cache, tokenizer, query_text, recent_tokens_text)
+        valid_mask = self.score_and_get_valid_mask_sparse(model, cache, tokenizer, query_text, recent_tokens_text)
 
         score_len = self._score_len
         self.score_val = None
@@ -592,7 +535,7 @@ class QueEnPress(BasePress):
     def score_and_get_valid_mask_sparse(
         self,
         model: PreTrainedModel,
-        cache: EvictCacheBatch,
+        cache: EvictCache,
         tokenizer: Optional[PreTrainedTokenizer] = None,
         query_text: Optional[str] = None,
         recent_tokens_text: Optional[str] = None,
@@ -611,32 +554,31 @@ class QueEnPress(BasePress):
         num_kv_heads = cache.n_heads_kv
         bsz = getattr(cache, "batch_size", 1)
 
-        # Per-slot scored length = len_k + offset, stacked so max() is a single sync.
         len_k_list, offset_list = cache.info["len_k"], cache.info["offset"]
-        len_k_t = (torch.stack(list(len_k_list)) if isinstance(len_k_list[0], torch.Tensor)
-                   else torch.tensor(list(len_k_list), device=model.device))
-        offset_t = (torch.stack(list(offset_list)) if isinstance(offset_list[0], torch.Tensor)
-                    else torch.tensor(list(offset_list), device=model.device))
-        if offset_t.dim() == 1:                      # scalar offset per layer → broadcast
+        len_k_t = (
+            torch.stack(list(len_k_list))
+            if isinstance(len_k_list[0], torch.Tensor)
+            else torch.tensor(list(len_k_list), device=model.device)
+        )
+        offset_t = (
+            torch.stack(list(offset_list))
+            if isinstance(offset_list[0], torch.Tensor)
+            else torch.tensor(list(offset_list), device=model.device)
+        )
+        if offset_t.dim() == 1:
             offset_t = offset_t.unsqueeze(1).expand_as(len_k_t)
-        # Slots are (sequence, kv-head) pairs; at B=1 this is just per-head.
         score_len_t = (len_k_t + offset_t).to(torch.int32).reshape(n_layers, bsz, num_kv_heads)
         max_scored = int(score_len_t.max().item())
 
-        self.score_val = torch.zeros(n_layers, bsz, num_kv_heads, max_scored,
-                                     dtype=model.dtype, device=model.device)
-        # EvictCacheBatch.reprune indexes score_len[layer] by flat slot, so keep it
-        # flat over B*H_kv; _exact_topk_mask reshapes it back.
+        self.score_val = torch.zeros(n_layers, bsz, num_kv_heads, max_scored, dtype=model.dtype, device=model.device)
         self._score_len = [score_len_t[l].reshape(-1) for l in range(n_layers)]
 
-        # ── KEEP marking ──
         if self.n_sink > 0:
-            self.score_val[:, :, :, :self.n_sink] = KEEP_VAL
+            self.score_val[:, :, :, : self.n_sink] = KEEP_VAL
 
         self.causal_mask_score = None
 
-        refinement_ids_list = self._build_refinement_ids(
-            tokenizer, query_text, recent_tokens_text, bsz=bsz)
+        refinement_ids_list = self._build_refinement_ids(tokenizer, query_text, recent_tokens_text, bsz=bsz)
 
         if refinement_ids_list:
             hooks, q_capture_hooks = [], []
@@ -644,8 +586,8 @@ class QueEnPress(BasePress):
 
             def make_q_capture_hook(layer_idx):
                 def _hook(module, inputs, output):
-                    # post-q_norm [bsz, heads, q_len, dim] or post-q_proj [bsz, q_len, heads*dim]
                     self._captured_pre_rope[layer_idx] = output
+
                 return _hook
 
             for L, layer in enumerate(model.model.layers):
@@ -664,10 +606,7 @@ class QueEnPress(BasePress):
             try:
                 with torch.no_grad():
                     for refinement_ids in refinement_ids_list:
-                        # refinement_ids is already [bsz, refinement_len]: one refinement pass per sequence,
-                        # built from that sequence's own recent tokens.
-                        model(input_ids=refinement_ids.to(model.device),
-                              past_key_values=cache, num_logits_to_keep=1)
+                        model(input_ids=refinement_ids.to(model.device), past_key_values=cache, num_logits_to_keep=1)
                         cache.restore_snapshot(snap)
             finally:
                 for h in hooks + q_capture_hooks:
@@ -682,190 +621,146 @@ class QueEnPress(BasePress):
         """Refinement-forward hook for the flattened EvictCache path. Uses the direct cache
         reference — some transformers wrappers strip past_key_values from kwargs."""
         cache = self._sparse_cache
-        # Base class on purpose: EvictCacheBatch and DDCache both subclass it.
         if not isinstance(cache, EvictCache) or not cache.info.get("flatten", False):
-            print(f"[QueEn] WARN: layer {module.layer_idx} cache is not a flattened "
-                  f"EvictCache; skipping", flush=True)
+            logger.warning(f"Layer {module.layer_idx} cache is not a flattened EvictCache; skipping")
             return output
-        self.score_queries_sparse(module, kwargs["hidden_states"], cache, output[1], kwargs)
+        self.score_queries_sparse(module, kwargs["hidden_states"], cache)
         return output
 
-    # ==================================================================
-    # The scoring kernel call: question- and window-query reuse, same-position re-RoPE,
-    #                          argmax kernel, prompt-scoped claim penalty
-    # ==================================================================
-    def score_queries_sparse(self, module, hidden_states, cache, attentions, kwargs):
-        from queen.kernels.score_argmax import fused_varlen_score_argmax
-
-        bsz, q_len_input, _ = hidden_states.shape
+    def score_queries_sparse(self, module, hidden_states, cache):
+        bsz, q_len, _ = hidden_states.shape
         num_heads = module.config.num_attention_heads
-        num_heads_kv = module.config.num_key_value_heads
+        num_kv_heads = module.config.num_key_value_heads
         head_dim = module.head_dim
-        num_kv_groups = num_heads // num_heads_kv
+        num_kv_groups = num_heads // num_kv_heads
         layer_idx = int(module.layer_idx)
-        rolling_size = self.refinement_size
-        depth = self.window_reuse_size
-        q_only_len_local = q_len_input - rolling_size if q_len_input >= rolling_size else 0
+        refinement_size = self.refinement_size
+        n_question_tokens = q_len - refinement_size if q_len >= refinement_size else 0
 
-        # ── Pre-RoPE Q (from the capture hook, else recomputed) ──
-        captured = self._captured_pre_rope.get(layer_idx)
+        queries = self._captured_queries(module, hidden_states)
+        device = queries.device
+
+        if n_question_tokens > 0 and layer_idx not in self._question_queries:
+            self._question_queries[layer_idx] = self._offload(queries[:, :, :n_question_tokens, :].detach().clone())
+
+        window = queries[:, :, -refinement_size:, :].detach()
+        pool_shape = (self.window_reuse_size, bsz, num_heads, refinement_size, head_dim)
+        pool, n_windows = self._update_window_pool(layer_idx, window, pool_shape)
+
+        n_slots = bsz * num_kv_heads
+        snapshot_lens = self._sparse_snapshot["len_k"][layer_idx] + self._sparse_snapshot["offset"][layer_idx]
+        slot_lens = snapshot_lens.to(torch.long).reshape(-1)
+        max_slot_len = int(slot_lens.max().item())
+        slot_starts = cache.info["cu_len_k"][layer_idx][:n_slots].to(torch.long)
+
+        question_queries = self._fetch(self._question_queries.get(layer_idx), device)
+        ordered_pool = pool[:n_windows] if n_windows < self.window_reuse_size else pool
+        window_queries = ordered_pool.permute(1, 2, 0, 3, 4).reshape(
+            bsz, num_heads, n_windows * refinement_size, head_dim
+        )
+
+        n_question = question_queries.shape[2] if question_queries is not None else 0
+        all_queries = (
+            torch.cat([question_queries, window_queries], dim=2) if question_queries is not None else window_queries
+        )
+        n_queries = n_question + n_windows * refinement_size
+
+        rotated = self._apply_rope_at_frontier(
+            module, all_queries, self._frontier_position(snapshot_lens), n_question, n_windows
+        )
+
+        slot_queries = rotated.view(bsz, num_kv_heads, num_kv_groups, n_queries, head_dim)
+        slot_queries = slot_queries.reshape(n_slots, num_kv_groups, n_queries, head_dim)
+
+        best_score, best_claim = fused_varlen_score_argmax(
+            slot_queries, cache.key_cache[layer_idx], slot_starts, slot_lens
+        )
+        best_score = torch.where(torch.isinf(best_score), torch.zeros_like(best_score), best_score)
+        del rotated, slot_queries
+
+        current = self.score_val[layer_idx, :, :, :max_slot_len]
+        self.score_val[layer_idx, :, :, :max_slot_len] = torch.maximum(
+            current, best_score.view(bsz, num_kv_heads, max_slot_len)
+        )
+
+        self._unified_qlen = n_queries
+        self._claim_penalty(layer_idx, slot_lens, best_claim, bsz, num_kv_heads)
+
+        del all_queries, window_queries, best_score, best_claim, pool, question_queries
+        self._captured_pre_rope.pop(layer_idx, None)
+
+    def _captured_queries(self, module, hidden_states):
+        bsz, q_len, _ = hidden_states.shape
+        num_heads = module.config.num_attention_heads
+        captured = self._captured_pre_rope.get(int(module.layer_idx))
         if captured is not None and captured.dim() == 4:
-            if captured.shape[1] == q_len_input and captured.shape[2] == num_heads:
-                queries_pre_input = captured.transpose(1, 2)
-            elif captured.shape[2] == q_len_input and captured.shape[1] == num_heads:
-                queries_pre_input = captured
-            else:
-                queries_pre_input = _prerope_query_states(module, hidden_states)
-        elif captured is not None and captured.dim() == 3 and captured.shape[1] == q_len_input:
-            queries_pre_input = captured.view(bsz, q_len_input, num_heads, head_dim).transpose(1, 2)
-        else:
-            queries_pre_input = _prerope_query_states(module, hidden_states)
+            if captured.shape[1] == q_len and captured.shape[2] == num_heads:
+                return captured.transpose(1, 2)
+            if captured.shape[2] == q_len and captured.shape[1] == num_heads:
+                return captured
+            return _prerope_query_states(module, hidden_states)
+        if captured is not None and captured.dim() == 3 and captured.shape[1] == q_len:
+            return captured.view(bsz, q_len, num_heads, module.head_dim).transpose(1, 2)
+        return _prerope_query_states(module, hidden_states)
 
-        queries_for_storage = queries_pre_input
-
-        # Question-query reuse fallback: seed the question Q here if `finalize_question_queries` wasn't used.
-        if q_only_len_local > 0 and layer_idx not in self._question_queries:
-            self._question_queries[layer_idx] = self._park(
-                queries_for_storage[:, :, :q_only_len_local, :].detach().clone())
-
-        # ── Window-query pool init ──
-        # `rb` is this layer's working copy on the device; self._window_queries holds the parked
-        # one, refreshed once the ring update is done.
-        device = queries_pre_input.device
-        rb_shape = (depth, bsz, num_heads, rolling_size, head_dim)
-        parked = self._window_queries.get(layer_idx)
-        if parked is None or parked.shape != rb_shape:
-            rb = torch.zeros(*rb_shape, device=device, dtype=queries_pre_input.dtype)
+    def _update_window_pool(self, layer_idx, window, pool_shape):
+        depth, bsz = pool_shape[0], pool_shape[1]
+        offloaded = self._window_queries.get(layer_idx)
+        if offloaded is None or offloaded.shape != pool_shape:
+            pool = torch.zeros(*pool_shape, device=window.device, dtype=window.dtype)
             self._window_queries_count[layer_idx] = 0
             self._window_queries_idx[layer_idx] = 0
         else:
-            rb = self._stage(parked, device)
+            pool = self._fetch(offloaded, window.device)
 
-        new_q = queries_for_storage[:, :, -rolling_size:, :].detach()
-        cnt_before = self._window_queries_count[layer_idx]
-
-        # ── Window-query pool admission / replacement ──
-        if cnt_before < depth:
-            # Not yet full → append.
-            idx = self._window_queries_idx[layer_idx]
-            rb[idx] = new_q
-            self._window_queries_idx[layer_idx] = (idx + 1) % depth
-            self._window_queries_count[layer_idx] = min(cnt_before + 1, depth)
+        n_windows = self._window_queries_count[layer_idx]
+        if n_windows < depth:
+            slot = self._window_queries_idx[layer_idx]
+            pool[slot] = window
+            self._window_queries_idx[layer_idx] = (slot + 1) % depth
+            self._window_queries_count[layer_idx] = min(n_windows + 1, depth)
         else:
-            # Full → keep the `depth` most diverse of {existing entries, new_q}.
-            # The dropped one may be an existing entry OR new_q itself: a layer whose Q
-            # barely moves between cycles rejects the newcomer as redundant.
-            all_candidates = torch.cat([rb, new_q.unsqueeze(0)], dim=0)
-            keep = self._select_diverse_keep(all_candidates, depth)          # [depth, B]
-            # Per-sequence gather: selected[d, b] = all_candidates[keep[d, b], b].
-            b_idx = torch.arange(bsz, device=keep.device).unsqueeze(0).expand(depth, -1)
-            rb.copy_(all_candidates[keep, b_idx])
+            candidates = torch.cat([pool, window.unsqueeze(0)], dim=0)
+            keep = self._select_diverse_keep(candidates, depth)
+            batch_idx = torch.arange(bsz, device=keep.device).unsqueeze(0).expand(depth, -1)
+            pool.copy_(candidates[keep, batch_idx])
             self._window_queries_idx[layer_idx] = 0
-            del all_candidates
+            del candidates
 
-        self._window_queries[layer_idx] = self._park(rb)
-        cnt = self._window_queries_count[layer_idx]
+        self._window_queries[layer_idx] = self._offload(pool)
+        return pool, self._window_queries_count[layer_idx]
 
-        # ── Cache layout ──
-        # Slots are (sequence, kv-head) pairs: the flat buffer holds B*H_kv segments and
-        # `cu_len_k` has B*H_kv + 1 entries. At B=1 this collapses to the per-head layout.
-        # Use the CURRENT cu_len_k (after this layer's update+prepare): the probe tokens
-        # are inserted at the end of EACH slot's segment, so the snapshot offsets are stale.
-        n_slots = bsz * num_heads_kv
-        current_cu = cache.info["cu_len_k"][layer_idx]
-        snap_len = self._sparse_snapshot["len_k"][layer_idx]
-        snap_offset = self._sparse_snapshot["offset"][layer_idx]
-        head_lens_gpu = (snap_len + snap_offset).to(torch.long).reshape(-1)   # [B*H_kv]
-        max_head_len = int(head_lens_gpu.max().item())
-        flat_cache = cache.key_cache[layer_idx]
-        cu_starts = current_cu[:n_slots].to(torch.long)
-
-        # ── Pool layout ── (a full pool is already curated by diversity selection,
-        # so its order is irrelevant)
-        cached_q = self._stage(self._question_queries.get(layer_idx), device)
-        ordered_rb = rb[:cnt] if cnt < depth else rb
-        ring_concat = ordered_rb.permute(1, 2, 0, 3, 4).reshape(
-            bsz, num_heads, cnt * rolling_size, head_dim)
-
-        # ── Unified pre-RoPE Q = [question queries | window-query pool] ──
-        # The seed-first order is what the prompt-claim gate below relies on.
-        q_only_n = cached_q.shape[2] if cached_q is not None else 0
-        unified_pre = torch.cat([cached_q, ring_concat], dim=2) if cached_q is not None else ring_concat
-        full_q_len = q_only_n + cnt * rolling_size
-
-        # ── Current probe frontier ──
+    def _frontier_position(self, snapshot_lens):
         seen_tokens = self._sparse_snapshot.get("seen_tokens", None)
         if isinstance(seen_tokens, torch.Tensor):
-            past_seen = int(seen_tokens.item())
-        elif seen_tokens is not None:
-            past_seen = int(seen_tokens)
-        else:
-            past_seen = int((snap_len + snap_offset).max().item())
+            return int(seen_tokens.item())
+        if seen_tokens is not None:
+            return int(seen_tokens)
+        return int(snapshot_lens.max().item())
 
-        # ── Same-position re-RoPE ──
-        # The question seed keeps its natural slot [past_seen, past_seen + q_only_n);
-        # EVERY ring entry is re-RoPE'd at the identical range
-        # [past_seen + q_only_n, past_seen + q_only_n + rolling_size), so no entry
-        # carries a positional handicap from how long ago it was produced.
-        q_positions = torch.arange(past_seen, past_seen + q_only_n, device=device)
-        ring_positions = torch.arange(
-            past_seen + q_only_n, past_seen + q_only_n + rolling_size, device=device).repeat(cnt)
-        positions = torch.cat([q_positions, ring_positions]).unsqueeze(0)
+    def _apply_rope_at_frontier(self, module, queries, past_seen, n_question, n_windows):
+        window_start = past_seen + n_question
+        question_positions = torch.arange(past_seen, window_start, device=queries.device)
+        window_positions = torch.arange(window_start, window_start + self.refinement_size, device=queries.device)
+        positions = torch.cat([question_positions, window_positions.repeat(n_windows)]).unsqueeze(0)
 
-        hidden_dummy = queries_pre_input.new_empty(1, full_q_len, 1)
-        cos_re, sin_re = module.rotary_emb(hidden_dummy, positions)
+        cos, sin = module.rotary_emb(queries.new_empty(1, positions.shape[1], 1), positions)
+        return (queries * cos.unsqueeze(1)) + (rotate_half(queries) * sin.unsqueeze(1))
 
-        # ── Score ──
-        post = (unified_pre * cos_re.unsqueeze(1)) + (_rotate_half(unified_pre) * sin_re.unsqueeze(1))
-
-        # Collapse the sequence and kv-head axes so the kernel sees B*H_kv slots in
-        # one grid: its per-slot (start, length) lookup handles any slot count, so a
-        # batch costs one launch, not `bsz` of them.
-        q_flat = post.view(bsz, num_heads_kv, num_kv_groups, full_q_len, head_dim)
-        q_flat = q_flat.reshape(n_slots, num_kv_groups, full_q_len, head_dim)
-
-        # The kernel tiles the queries in blocks of 64 and returns, per key, the max score
-        # and the index of the winning query ("claim") as a free byproduct.
-        best_score, best_claim = fused_varlen_score_argmax(
-            q_flat, flat_cache, cu_starts, head_lens_gpu)   # [B*H_kv, max_head_len]
-        best_score = torch.where(
-            torch.isinf(best_score), torch.zeros_like(best_score), best_score)
-        del post, q_flat
-
-        cur = self.score_val[layer_idx, :, :, :max_head_len]
-        self.score_val[layer_idx, :, :, :max_head_len] = torch.maximum(
-            cur, best_score.view(bsz, num_heads_kv, max_head_len))
-
-        self._unified_qlen = full_q_len
-        self._claim_penalty(layer_idx, head_lens_gpu, best_claim, bsz, num_heads_kv)
-
-        # Only the parked host copies survive this layer.
-        del unified_pre, ring_concat, best_score, best_claim, rb, cached_q
-        # Scoring for this layer is done and nothing else consumes the captured Q; at
-        # large batch these add up to hundreds of MB across the layer hooks.
-        self._captured_pre_rope.pop(layer_idx, None)
-        return
-
-    # ------------------------------------------------------------------
-    # Window-query pool diversity helpers
-    # ------------------------------------------------------------------
     def _pairwise_similarity(self, candidates: torch.Tensor) -> torch.Tensor:
         """Pairwise cosine similarity over candidate ring entries.
 
         candidates: [N, bsz, num_heads, rolling_size, head_dim] → [N, N], diagonal zeroed.
         """
-        cands_mean = candidates.mean(dim=3)                 # [N, bsz, H, D]
+        cands_mean = candidates.mean(dim=3)
         cands_norm = F.normalize(cands_mean, dim=-1)
         sim = torch.einsum("ibhd,jbhd->ijbh", cands_norm, cands_norm)
 
-        sim_h = sim.mean(dim=-1)                            # averaged over heads (Eq. 3)
+        sim_h = sim.mean(dim=-1)
 
-        # Keep the batch axis: each sequence curates its own pool from its own
-        # queries. Collapsing it (a batch mean) would let one sequence's redundancy
-        # decide what another sequence forgets.
         N = sim_h.shape[0]
         eye = torch.eye(N, device=sim_h.device, dtype=sim_h.dtype).unsqueeze(-1)
-        return sim_h * (1.0 - eye)                          # [N, N, B]
+        return sim_h * (1.0 - eye)
 
     def _select_diverse_keep(self, candidates: torch.Tensor, keep_count: int) -> torch.Tensor:
         """Per-sequence diversity selection.
@@ -882,18 +777,13 @@ class QueEnPress(BasePress):
         if N <= keep_count:
             return torch.arange(N, device=device).unsqueeze(1).expand(-1, B).contiguous()
 
-        redundancy = self._pairwise_similarity(candidates).sum(dim=1)       # [N, B]
-        drop = redundancy.topk(N - keep_count, dim=0).indices               # [N-keep, B]
+        redundancy = self._pairwise_similarity(candidates).sum(dim=1)
+        drop = redundancy.topk(N - keep_count, dim=0).indices
         keep_mask = torch.ones(N, B, dtype=torch.bool, device=device)
         keep_mask.scatter_(0, drop, False)
-        # nonzero on the transposed mask yields (b, n) pairs ordered by b then n,
-        # so reshaping to [B, keep_count] keeps each sequence's indices ascending.
         keep = keep_mask.t().nonzero(as_tuple=True)[1].view(B, keep_count)
-        return keep.t().contiguous()                                        # [keep_count, B]
+        return keep.t().contiguous()
 
-    # ------------------------------------------------------------------
-    # Single-KV restriction: claim-group penalty scoped to PROMPT-claimed keys
-    # ------------------------------------------------------------------
     def _claim_penalty(self, layer_idx, head_lens, claim, bsz, num_heads_kv):
         """Demote keys that are non-representative within their claim group — but only
         when the claiming query is a prompt (question-seed) query.
@@ -919,56 +809,60 @@ class QueEnPress(BasePress):
           - heads with L <= 1 and padding positions are untouched.
         """
         try:
-            snap = self._sparse_snapshot
-            if snap is None:
+            snapshot = self._sparse_snapshot
+            if snapshot is None:
                 return
-            qq = self._question_queries or {}
-            qlen = getattr(self, "_unified_qlen", None)
-            if layer_idx not in qq or not qlen:
-                return                                    # no prompt-query seed → no penalty
-            n_seed = int(qq[layer_idx].shape[2])
+            question_queries = self._question_queries or {}
+            n_queries = getattr(self, "_unified_qlen", None)
+            if layer_idx not in question_queries or not n_queries:
+                return
+            n_seed = int(question_queries[layer_idx].shape[2])
             if n_seed <= 0:
                 return
 
-            n_slots, W = claim.shape                              # n_slots = B * H_kv
-            thr = self.keep_threshold
-            sv = self.score_val
-            dev = sv.device
-            hl = head_lens if torch.is_tensor(head_lens) else torch.as_tensor(head_lens)
-            hl = hl.to(device=dev, dtype=torch.long).reshape(n_slots, 1)
-            sl = snap["len_k"][layer_idx]
-            lk = sl if torch.is_tensor(sl) else torch.as_tensor(sl)
-            lk = lk.to(device=dev, dtype=torch.long).reshape(n_slots, 1)
+            n_slots, width = claim.shape
+            score_val = self.score_val
+            device = score_val.device
+            slot_lens = head_lens if torch.is_tensor(head_lens) else torch.as_tensor(head_lens)
+            slot_lens = slot_lens.to(device=device, dtype=torch.long).reshape(n_slots, 1)
+            snapshot_lens = snapshot["len_k"][layer_idx]
+            snapshot_lens = snapshot_lens if torch.is_tensor(snapshot_lens) else torch.as_tensor(snapshot_lens)
+            snapshot_lens = snapshot_lens.to(device=device, dtype=torch.long).reshape(n_slots, 1)
 
-            s = sv[layer_idx, :bsz, :num_heads_kv, :W].reshape(n_slots, W).float()
-            idx = torch.arange(W, device=dev).view(1, W)
-            valid = idx < hl                                      # scored positions
-            cl = claim[:, :W].long().clamp_(min=0)                # [B*H_kv, W]
-            Nc = int(cl.max().item()) + 1                         # single sync
-            fid = cl + torch.arange(n_slots, device=dev).view(n_slots, 1) * Nc
-            s_for_max = torch.where(valid, s, torch.full_like(s, float("-inf")))
-            gmax = torch.full((n_slots * Nc,), float("-inf"), device=dev)
-            gmax = gmax.scatter_reduce(0, fid.reshape(-1), s_for_max.reshape(-1),
-                                       reduce="amax", include_self=True)
-            is_top = s >= (gmax[fid.reshape(-1)].view(n_slots, W) - 1e-6)
+            scores = score_val[layer_idx, :bsz, :num_heads_kv, :width].reshape(n_slots, width).float()
+            positions = torch.arange(width, device=device).view(1, width)
+            valid = positions < slot_lens
+            claims = claim[:, :width].long().clamp_(min=0)
+            n_claims = int(claims.max().item()) + 1
+            group_ids = claims + torch.arange(n_slots, device=device).view(n_slots, 1) * n_claims
+            masked_scores = torch.where(valid, scores, torch.full_like(scores, float("-inf")))
+            group_max = torch.full((n_slots * n_claims,), float("-inf"), device=device)
+            group_max = group_max.scatter_reduce(
+                0, group_ids.reshape(-1), masked_scores.reshape(-1), reduce="amax", include_self=True
+            )
+            is_top = scores >= (group_max[group_ids.reshape(-1)].view(n_slots, width) - 1e-6)
 
-            prompt_claimed = (cl % int(qlen)) < n_seed            # the single-KV restriction gate
+            prompt_claimed = (claims % int(n_queries)) < n_seed
 
-            mask = valid & (hl > 1) & (idx < lk) & (s < thr) & (~is_top) & prompt_claimed
-            sv[layer_idx, :bsz, :num_heads_kv, :W] = torch.where(mask, s - 2.0, s).to(
-                sv.dtype).view(bsz, num_heads_kv, W)
+            demote = (
+                valid
+                & (slot_lens > 1)
+                & (positions < snapshot_lens)
+                & (scores < self.keep_threshold)
+                & (~is_top)
+                & prompt_claimed
+            )
+            score_val[layer_idx, :bsz, :num_heads_kv, :width] = (
+                torch.where(demote, scores - 2.0, scores).to(score_val.dtype).view(bsz, num_heads_kv, width)
+            )
             if not getattr(self, "_cp_ok", False):
-                print(f"[QueEn] prompt-claim-scoped penalty (n_seed={n_seed}, Qlen={qlen}, "
-                      f"B={bsz} x {num_heads_kv} kv-heads)", flush=True)
+                logger.info(f"Single-KV restriction active (n_seed={n_seed}, n_queries={n_queries})")
                 self._cp_ok = True
         except Exception as e:
             if not getattr(self, "_cp_warned", False):
-                print(f"[QueEn] penalty skipped: {e}", flush=True)
+                logger.warning(f"Single-KV restriction skipped: {e}")
                 self._cp_warned = True
 
-    # ------------------------------------------------------------------
-    # Exact budget selection
-    # ------------------------------------------------------------------
     def _exact_topk_mask(self) -> torch.Tensor:
         """Top-k over all (layer, head, position) scores, **per sequence**.
 
@@ -977,42 +871,32 @@ class QueEnPress(BasePress):
         lets heads keep different numbers of tokens — but never across sequences: each
         one gets its own budget, so a long generation cannot eat a short one's cache.
         """
-        sv = self.score_val                                  # [n_layers, B, num_kv, max_scored]
-        n_layers, bsz, num_kv, max_scored = sv.shape
-        # Per-layer scored lengths → valid-position mask in one broadcast compare
-        # (a per-head .item()/slice-assign cost 288 GPU syncs per call).
-        sl = self._score_len
-        lens = sl if torch.is_tensor(sl) else torch.stack(
-            [t if torch.is_tensor(t) else torch.as_tensor(t) for t in sl])
-        lens = lens.to(device=sv.device).reshape(n_layers, bsz, num_kv, 1)  # from flat slots
-        ar = torch.arange(max_scored, device=sv.device).view(1, 1, 1, -1)
-        vp = ar < lens                                       # padding excluded
+        score_val = self.score_val
+        n_layers, bsz, num_kv, max_scored = score_val.shape
+        score_len = self._score_len
+        lens = (
+            score_len
+            if torch.is_tensor(score_len)
+            else torch.stack([t if torch.is_tensor(t) else torch.as_tensor(t) for t in score_len])
+        )
+        lens = lens.to(device=score_val.device).reshape(n_layers, bsz, num_kv, 1)
+        positions = torch.arange(max_scored, device=score_val.device).view(1, 1, 1, -1)
+        valid = positions < lens
 
-        # [B, n_layers * num_kv * max_scored] so top-k runs independently per sequence.
-        vp_flat = vp.permute(1, 0, 2, 3).reshape(bsz, -1)
-        work = sv.float().masked_fill(~vp, float("-inf")).permute(1, 0, 2, 3).reshape(bsz, -1)
-        valid_per_seq = vp_flat.sum(dim=1)
-        n_valid = int(valid_per_seq.sum().item())            # single sync
+        valid_flat = valid.permute(1, 0, 2, 3).reshape(bsz, -1)
+        scores_flat = score_val.float().masked_fill(~valid, float("-inf")).permute(1, 0, 2, 3).reshape(bsz, -1)
+        valid_per_seq = valid_flat.sum(dim=1)
+        n_valid = int(valid_per_seq.sum().item())
 
         if self.target_tokens_per_head > 0:
             target = self.target_tokens_per_head * num_kv * n_layers
         else:
             target = int((n_valid // bsz) * (1.0 - self.compression_ratio))
 
-        # `torch.topk` needs one k for the whole batch, but a sequence with fewer valid
-        # positions than `target` must not drag the others down — clamping k to the batch
-        # minimum would make a short sequence shrink everyone else's budget. Take k at the
-        # batch maximum and drop any selection that landed on padding, so each sequence
-        # ends up with min(target, its own valid count).
         k = min(target, int(valid_per_seq.max().item()))
-        topk = torch.topk(work, k, dim=1).indices            # [B, k]
-        mask = torch.zeros_like(work, dtype=torch.bool)
+        topk = torch.topk(scores_flat, k, dim=1).indices
+        mask = torch.zeros_like(scores_flat, dtype=torch.bool)
         mask.scatter_(1, topk, True)
-        mask &= vp_flat
+        mask &= valid_flat
         mask = mask.view(bsz, n_layers, num_kv, max_scored).permute(1, 0, 2, 3).contiguous()
         return mask
-
-    # NOTE: BasePress.compress is deliberately NOT implemented. QueEn never registers
-    # the prefill compression hook (see __call__), so it is unreachable; leaving the base
-    # class's NotImplementedError in place makes any misuse fail loudly instead of
-    # silently passing the cache through uncompressed.

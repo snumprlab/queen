@@ -8,6 +8,9 @@ results/
 logs/
 *.log
 
+# Fetched by scripts/prepare_lcb_tests.py (3.7 GB)
+queen/evaluation/lcb/test_cases/
+
 # Local scratch
 .venv/
 .DS_Store

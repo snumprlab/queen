@@ -94,7 +94,7 @@ scored. The fetched queries then score the cache in tiles of 64, with only the c
 tile's attention matrix on the GPU. The tiling is exact: each key's score is a maximum over
 queries, so the running maximum across tiles equals the score over the full pool.
 
-*Implementation:* `_park` / `_stage` in `queen/press.py`, and the Triton kernel in
+*Implementation:* `_offload` / `_fetch` in `queen/press.py`, and the Triton kernel in
 `queen/kernels/score_argmax.py` (`BLOCK_Q = 64`).
 
 ## Unified scoring and eviction

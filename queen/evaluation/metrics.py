@@ -16,6 +16,7 @@ LiveCodeBench below.
 LiveCodeBench is scored by executing the official test cases, via the LCB scorer
 vendored under `lcb/utils/`.
 """
+
 from __future__ import annotations
 
 import functools
@@ -30,9 +31,6 @@ from typing import Any, Dict, List, Optional
 _SYMPY_TIMEOUT_S = 3
 
 
-# --------------------------------------------------------------------------- #
-# extraction
-# --------------------------------------------------------------------------- #
 def extract_boxed(text: Optional[str]) -> Optional[str]:
     """Content of the last `\\boxed{...}`, with balanced braces.
 
@@ -58,9 +56,6 @@ def extract_boxed(text: Optional[str]) -> Optional[str]:
     return None
 
 
-# --------------------------------------------------------------------------- #
-# normalisation
-# --------------------------------------------------------------------------- #
 _STRIP = ["\\left", "\\right", "\\!", "\\,", "\\;", "\\ ", "$", "\\$", "~"]
 
 
@@ -78,7 +73,7 @@ def normalize_answer(s: Optional[str]) -> Optional[str]:
     s = s.replace("\\%", "").replace("%", "")
     s = s.replace("\\cdot", "*").replace("\\times", "*")
     s = re.sub(r"\\mathrm\s*\{([^{}]*)\}", r"\1", s)
-    s = re.sub(r"(\d),(\d\d\d)\b", r"\1\2", s)          # 1,000 -> 1000
+    s = re.sub(r"(\d),(\d\d\d)\b", r"\1\2", s)
     s = s.replace(" ", "").rstrip(".")
     s = re.sub(r"\\+$", "", s)
     if s.startswith("{") and s.endswith("}") and s.count("{") == 1:
@@ -86,9 +81,6 @@ def normalize_answer(s: Optional[str]) -> Optional[str]:
     return s
 
 
-# --------------------------------------------------------------------------- #
-# equivalence
-# --------------------------------------------------------------------------- #
 class _Timeout(Exception):
     pass
 
@@ -100,7 +92,7 @@ def _alarm(signum, frame):
 def _latex_to_expr(s: str) -> str:
     """Small LaTeX -> sympy-parsable string converter (fractions, roots, powers, pi)."""
     s = s.replace("\\pi", "pi").replace("\\infty", "oo")
-    for _ in range(4):  # nested fractions / roots
+    for _ in range(4):
         s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", s)
         s = re.sub(r"\\sqrt\[(\d+)\]\{([^{}]+)\}", r"((\2)**(1/\1))", s)
         s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
@@ -135,8 +127,6 @@ def _sym_equal(a: str, b: str) -> bool:
     import sympy
     from sympy.parsing.sympy_parser import parse_expr
 
-    # SIGALRM bounds sympy.simplify, which can hang on pathological input. It is only
-    # available in the main thread; elsewhere the comparison runs without a bound.
     use_alarm = hasattr(signal, "SIGALRM") and threading.current_thread() is threading.main_thread()
     if use_alarm:
         prev = signal.signal(signal.SIGALRM, _alarm)
@@ -165,7 +155,6 @@ def is_equivalent(pred: Optional[str], gold: Optional[str]) -> bool:
         return True
     if p is None or g is None or not p or not g:
         return False
-    # tuples / intervals element-wise
     if p[:1] in "([" and g[:1] in "([" and p[-1:] in ")]" and g[-1:] in ")]":
         if p[0] == g[0] and p[-1] == g[-1]:
             pp, gg = _split_top(p[1:-1]), _split_top(g[1:-1])
@@ -176,9 +165,6 @@ def is_equivalent(pred: Optional[str], gold: Optional[str]) -> bool:
     return _sym_equal(p, g)
 
 
-# --------------------------------------------------------------------------- #
-# scoring
-# --------------------------------------------------------------------------- #
 def score_math(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Answer accuracy, plus per-subject / per-level breakdowns when present.
 
@@ -212,13 +198,11 @@ def score_math(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
     if by_subject:
         metrics["per_subject"] = {
-            k: {"correct": sum(v), "total": len(v), "accuracy": sum(v) / len(v)}
-            for k, v in sorted(by_subject.items())
+            k: {"correct": sum(v), "total": len(v), "accuracy": sum(v) / len(v)} for k, v in sorted(by_subject.items())
         }
     if by_level:
         metrics["per_level"] = {
-            k: {"correct": sum(v), "total": len(v), "accuracy": sum(v) / len(v)}
-            for k, v in sorted(by_level.items())
+            k: {"correct": sum(v), "total": len(v), "accuracy": sum(v) / len(v)} for k, v in sorted(by_level.items())
         }
     return metrics
 
@@ -238,12 +222,13 @@ def score_lcb(records: List[Dict[str, Any]], cache_path: Path) -> Dict[str, Any]
     for rec in records:
         gen = rec["prediction"]
         parts = gen.split("\n</think>\n\n", 1)
-        jobs.append({
-            **{k: rec["meta"][k] for k in
-               ("global_id", "question_id", "contest_id", "contest_date", "tests")},
-            "gen": [parts[1] if len(parts) > 1 else gen],
-            "sample_idx": rec.get("sample_idx", 0),
-        })
+        jobs.append(
+            {
+                **{k: rec["meta"][k] for k in ("global_id", "question_id", "contest_id", "contest_date", "tests")},
+                "gen": [parts[1] if len(parts) > 1 else gen],
+                "sample_idx": rec.get("sample_idx", 0),
+            }
+        )
 
     pass1 = compute_scores(jobs, str(cache_path))
     return {
@@ -253,8 +238,7 @@ def score_lcb(records: List[Dict[str, Any]], cache_path: Path) -> Dict[str, Any]
     }
 
 
-def score(benchmark: str, records: List[Dict[str, Any]], *,
-          cache_path: Optional[Path] = None) -> Dict[str, Any]:
+def score(benchmark: str, records: List[Dict[str, Any]], *, cache_path: Optional[Path] = None) -> Dict[str, Any]:
     if benchmark == "lcb":
         if cache_path is None:
             raise ValueError("cache_path is required to score LiveCodeBench")

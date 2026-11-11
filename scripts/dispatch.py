@@ -18,6 +18,7 @@ Examples
 
 Extra `--key value` flags are forwarded verbatim to `scripts/run.py`.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -40,18 +41,15 @@ from queen.evaluation.runner import RunConfig  # noqa: E402
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--benchmark", default="aime25", choices=("aime25", "math500", "lcb"))
     p.add_argument("--method", default="queen", choices=("queen", "fullkv"))
     p.add_argument("--gpus", default="", help="Comma-separated GPU ids. Default: all visible.")
-    p.add_argument("--num_shards", type=int, default=0,
-                   help="Default: one shard per GPU.")
+    p.add_argument("--num_shards", type=int, default=0, help="Default: one shard per GPU.")
     p.add_argument("--output_dir", default="results")
     p.add_argument("--run_id", default="", help="Shared id so shards land side by side.")
     p.add_argument("--log_dir", default="", help="Default: <output_dir>/logs/<run_id>.")
-    p.add_argument("--skip_scoring", action="store_true",
-                   help="Merge only; do not score the union.")
+    p.add_argument("--skip_scoring", action="store_true", help="Merge only; do not score the union.")
     p.add_argument("--dry_run", action="store_true")
     args, extra = p.parse_known_args()
     return args, extra
@@ -64,11 +62,21 @@ def resolve_gpus(spec: str) -> list[str]:
     if visible:
         return [g.strip() for g in visible.split(",") if g.strip()]
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-                             capture_output=True, text=True, check=True).stdout
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True, text=True, check=True
+        ).stdout
         return [line.strip() for line in out.splitlines() if line.strip()]
     except Exception as exc:  # noqa: BLE001
         raise SystemExit(f"could not detect GPUs ({exc}); pass --gpus explicitly")
+
+
+def extra_value(extra: list[str], flag: str, default):
+    for i, arg in enumerate(extra):
+        if arg == flag:
+            return extra[i + 1]
+        if arg.startswith(f"{flag}="):
+            return arg.split("=", 1)[1]
+    return default
 
 
 def main():
@@ -79,14 +87,15 @@ def main():
     log_dir = Path(args.log_dir) if args.log_dir else Path(args.output_dir) / "logs" / run_id
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[dispatch] {args.benchmark} / {args.method} | {num_shards} shard(s) "
-          f"over GPU(s) {','.join(gpus)} | run_id={run_id}", flush=True)
+    print(
+        f"[dispatch] {args.benchmark} / {args.method} | {num_shards} shard(s) "
+        f"over GPU(s) {','.join(gpus)} | run_id={run_id}",
+        flush=True,
+    )
 
-    # The merged-results directory is named after the budget, so the dispatcher has to
-    # know any --target_size the caller forwarded to the shards.
-    target_size = RunConfig.__dataclass_fields__["target_size"].default
-    if "--target_size" in extra:
-        target_size = int(extra[extra.index("--target_size") + 1])
+    defaults = RunConfig.__dataclass_fields__
+    target_size = int(extra_value(extra, "--target_size", defaults["target_size"].default))
+    model = extra_value(extra, "--model", defaults["model"].default)
 
     pending = list(range(num_shards))
     running: list[tuple[int, subprocess.Popen, object, str, str]] = []
@@ -95,15 +104,24 @@ def main():
 
     def launch(shard_id: int, gpu: str):
         cmd = [
-            sys.executable, str(REPO_ROOT / "scripts" / "run.py"),
-            "--benchmark", args.benchmark,
-            "--method", args.method,
-            "--device", "cuda:0",           # the shard sees exactly one GPU
-            "--shard_id", str(shard_id),
-            "--num_shards", str(num_shards),
-            "--output_dir", args.output_dir,
-            "--run_id", run_id,
-            "--skip_scoring", "True",        # score once, after the merge
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run.py"),
+            "--benchmark",
+            args.benchmark,
+            "--method",
+            args.method,
+            "--device",
+            "cuda:0",
+            "--shard_id",
+            str(shard_id),
+            "--num_shards",
+            str(num_shards),
+            "--output_dir",
+            args.output_dir,
+            "--run_id",
+            run_id,
+            "--skip_scoring",
+            "True",
             *extra,
         ]
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu}
@@ -112,8 +130,7 @@ def main():
             print(f"[dry-run] GPU {gpu}: {' '.join(cmd)}", flush=True)
             return None
         handle = open(log_path, "w")
-        proc = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT,
-                                env=env, cwd=str(REPO_ROOT))
+        proc = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT, env=env, cwd=str(REPO_ROOT))
         print(f"[dispatch] shard {shard_id} -> GPU {gpu} (log: {log_path})", flush=True)
         return proc, handle, str(log_path)
 
@@ -122,7 +139,7 @@ def main():
             shard_id = pending.pop(0)
             gpu = free.pop(0)
             launched = launch(shard_id, gpu)
-            if launched is None:      # dry run
+            if launched is None:
                 free.append(gpu)
                 continue
             proc, handle, log_path = launched
@@ -141,17 +158,22 @@ def main():
                 print(f"[dispatch] shard {shard_id} finished", flush=True)
             else:
                 failures.append(shard_id)
-                print(f"[dispatch] shard {shard_id} FAILED (exit {proc.returncode}); "
-                      f"see {log_path}", flush=True)
+                print(f"[dispatch] shard {shard_id} FAILED (exit {proc.returncode}); " f"see {log_path}", flush=True)
 
     if args.dry_run:
         return
     if failures:
         raise SystemExit(f"[dispatch] {len(failures)} shard(s) failed: {sorted(failures)}")
 
-    # ---- Merge + score ----
-    base = RunConfig(benchmark=args.benchmark, method=args.method, target_size=target_size,
-                     output_dir=args.output_dir, run_id=run_id, num_shards=num_shards)
+    base = RunConfig(
+        benchmark=args.benchmark,
+        method=args.method,
+        model=model,
+        target_size=target_size,
+        output_dir=args.output_dir,
+        run_id=run_id,
+        num_shards=num_shards,
+    )
     records = []
     for shard_id in range(num_shards):
         cfg = RunConfig(**{**base.__dict__, "shard_id": shard_id})
@@ -160,10 +182,11 @@ def main():
             print(f"[dispatch] WARNING: no predictions for shard {shard_id} ({path})", flush=True)
             continue
         records.extend(mt.load_records(path))
+    if not records:
+        raise SystemExit(f"[dispatch] no predictions to merge for run_id={run_id}")
     records.sort(key=lambda r: r["index"])
 
-    merged_dir = (Path(args.output_dir) /
-                  "__".join([args.benchmark, "merged", args.method, base.budget_tag]) / run_id)
+    merged_dir = Path(args.output_dir) / "__".join([args.benchmark, "merged", args.method, base.budget_tag]) / run_id
     merged_dir.mkdir(parents=True, exist_ok=True)
     merged_path = merged_dir / "predictions.jsonl"
     with open(merged_path, "w") as fh:

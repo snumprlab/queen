@@ -17,6 +17,8 @@ Examples
 
 Every field of `queen.evaluation.runner.RunConfig` is a flag.
 """
+
+import logging
 import sys
 from pathlib import Path
 
@@ -29,6 +31,8 @@ from queen.evaluation.runner import RunConfig, run  # noqa: E402
 
 
 def main(**kwargs):
+    logging.basicConfig(stream=sys.stdout, format="%(message)s")
+    logging.getLogger("queen").setLevel(logging.INFO)
     unknown = set(kwargs) - set(RunConfig.__dataclass_fields__)
     if unknown:
         valid = ", ".join(sorted(RunConfig.__dataclass_fields__))

@@ -85,9 +85,11 @@ python scripts/run.py --benchmark aime25 --method queen \
 ## Scoring separately
 
 Generation and scoring can be split — useful for LiveCodeBench, whose scorer executes
-model-generated code:
+model-generated code. Scoring needs the test cases, fetched once with
+`scripts/prepare_lcb_tests.py`:
 
 ```bash
+python scripts/prepare_lcb_tests.py
 python scripts/dispatch.py --benchmark lcb --gpus 4,5,6,7 --skip_scoring
 python scripts/score.py --benchmark lcb --path results/lcb__merged__queen__budget2048/<run_id>
 ```
@@ -107,8 +109,8 @@ poison the measurement at `B=N-1`; OOM is caught and reported rather than raised
 
 ### Batching
 
-`--batch_size N` with `--cache dd` uses `DDCache`: decode tokens land in a small dense
-buffer and are folded into the per-head variable-length flat cache once per interval.
+`--batch_size N` with `--cache buffered`: decode tokens land in a small buffer and are
+folded into the per-head variable-length flat cache once per interval.
 `--cache flat` is single-sequence only.
 
 The prompt is prefilled in one forward over `[B, L]`, which is what a server does and
@@ -129,7 +131,7 @@ the first success. Ascending from below costs a long run at every step.
 for B in $(seq 60 -1 20); do
   CUDA_VISIBLE_DEVICES=7 PYTORCH_ALLOC_CONF=expandable_segments:True \
   python scripts/bench_throughput.py --method queen --batch_size $B \
-      --budget 3072 --cache dd --out sweep.jsonl
+      --budget 3072 --cache buffered --out sweep.jsonl
 done   # stop at the first line without "OOM"
 ```
 

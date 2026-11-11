@@ -7,10 +7,11 @@ scorer will later need in `meta`.
     math500   MATH-500                               -> boxed answer, sympy equivalence
     lcb       LiveCodeBench v5, 279 problems         -> pass@1 by executing tests
 
-AIME/MATH-500 stream from HuggingFace on first use and are cached there afterwards. LCB
-ships with the repository (`lcb/data/livecodebench_v5.jsonl`) because its records embed
-the test cases the scorer executes.
+AIME/MATH-500 stream from HuggingFace on first use and are cached there afterwards. The
+LCB prompts ship with the repository (`lcb/data/livecodebench_v5.jsonl`); the test cases
+the scorer executes are fetched once with `scripts/prepare_lcb_tests.py`.
 """
+
 from __future__ import annotations
 
 import json
@@ -57,10 +58,8 @@ def _load_hf(benchmark: str) -> List[Sample]:
     df = load_dataset(repo, split=split).to_pandas()
     samples = []
     for i, row in df.iterrows():
-        meta = {k: row[k] for k in ("subject", "level", "unique_id", "solution", "id")
-                if k in df.columns}
-        samples.append(Sample(index=int(i), prompt=str(row[q_key]),
-                              answer=str(row[a_key]), meta=meta))
+        meta = {k: row[k] for k in ("subject", "level", "unique_id", "solution", "id") if k in df.columns}
+        samples.append(Sample(index=int(i), prompt=str(row[q_key]), answer=str(row[a_key]), meta=meta))
     return samples
 
 
@@ -73,20 +72,18 @@ def _load_lcb(path: Path) -> List[Sample]:
             if not line.strip():
                 continue
             row = json.loads(line)
-            # `prompt` already carries the question, I/O format and starter code; the
-            # remaining fields are what the scorer needs to run the tests.
-            samples.append(Sample(
-                index=i,
-                prompt=row["prompt"],
-                answer=None,
-                meta={k: row[k] for k in
-                      ("global_id", "question_id", "contest_id", "contest_date", "tests")},
-            ))
+            samples.append(
+                Sample(
+                    index=i,
+                    prompt=row["prompt"],
+                    answer=None,
+                    meta={k: row[k] for k in ("global_id", "question_id", "contest_id", "contest_date", "tests")},
+                )
+            )
     return samples
 
 
-def select(samples: List[Sample], *, num_samples: int = 0, start: int = 0,
-           sample_ids: str = "") -> List[Sample]:
+def select(samples: List[Sample], *, num_samples: int = 0, start: int = 0, sample_ids: str = "") -> List[Sample]:
     """Subset a benchmark: explicit ids win, else `[start : start + num_samples]`."""
     if sample_ids:
         wanted = [int(x) for x in str(sample_ids).split(",") if x.strip() != ""]
@@ -102,6 +99,5 @@ def select(samples: List[Sample], *, num_samples: int = 0, start: int = 0,
 def build_tokens(tokenizer, sample: Sample, device):
     """Apply the model's chat template to one sample and move it to `device`."""
     messages = [{"role": "user", "content": sample.prompt}]
-    tokens = tokenizer.apply_chat_template(
-        messages, return_tensors="pt", add_generation_prompt=True)
+    tokens = tokenizer.apply_chat_template(messages, return_tensors="pt", add_generation_prompt=True)
     return tokens.to(device)

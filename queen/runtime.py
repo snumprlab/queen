@@ -22,9 +22,11 @@ Sampling on the compressed path is temperature-only multinomial (`softmax(logits
 with no top-p/top-k. The uncompressed Full-KV baseline uses `model.generate` with the
 model-card sampling settings.
 """
+
 from __future__ import annotations
 
 import gc
+import logging
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -32,8 +34,9 @@ import torch
 from transformers.cache_utils import DynamicCache
 
 from queen.attention import patch_model_attention, restore_model_attention
-
 from queen.press import QueEnPress
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "GenerationConfig",
@@ -138,7 +141,7 @@ def _generate_fullkv(model, tokenizer, tokens, cfg: GenerationConfig) -> Generat
         min_p=cfg.min_p,
         max_new_tokens=cfg.max_new_tokens,
     )
-    gen_ids = out[0, tokens.shape[1]:].tolist()
+    gen_ids = out[0, tokens.shape[1] :].tolist()
     return GenerationResult(
         text=tokenizer.decode(gen_ids, skip_special_tokens=True),
         token_ids=gen_ids,
@@ -173,25 +176,25 @@ def generate(
 
     if tokens.shape[0] != 1:
         raise ValueError(
-            f"generate() is single-sequence (got batch {tokens.shape[0]}). Batched "
-            f"decoding runs on DDCache, which prefills each sequence separately and "
-            f"stacks them — see scripts/bench_throughput.py --cache dd."
+            f"generate() is single-sequence (got batch {tokens.shape[0]}). For batched "
+            f"decoding see scripts/bench_throughput.py --cache buffered."
         )
 
     def log(msg):
         if verbose:
-            print(msg, flush=True)
+            logger.info(msg)
 
     if query_text is None:
         query_text = tokenizer.decode(tokens[0], skip_special_tokens=True)
 
-    # ---- Prefill (no compression; ratio is 0.0 here by construction) ----
     cache = DynamicCache()
     with press(model):
         model.model(input_ids=tokens, past_key_values=cache)
     prefill_len = cache.get_seq_length()
-    log(f"[queen] prompt={tokens.shape[1]} tok, prefill cache={prefill_len}, "
-        f"target/head={target_size}, interval={compression_interval}")
+    log(
+        f"[queen] prompt={tokens.shape[1]} tok, prefill cache={prefill_len}, "
+        f"target/head={target_size}, interval={compression_interval}"
+    )
 
     stop_ids = _stop_ids(model)
     generated_ids: List[int] = []
@@ -210,34 +213,25 @@ def generate(
                 need = (cache_len - compressed_cache_len) >= compression_interval
 
             if need:
-                recent_ids = generated_ids[-press.refinement_recent_tokens:] if generated_ids else []
-                recent_text = (tokenizer.decode(recent_ids, skip_special_tokens=False)
-                               if recent_ids else None)
+                recent_ids = generated_ids[-press.refinement_recent_tokens :] if generated_ids else []
+                recent_text = tokenizer.decode(recent_ids, skip_special_tokens=False) if recent_ids else None
                 press._refinement_ids_override = recent_ids or None
 
                 if is_compressed:
-                    # ---- Sparse recompression, in place on the EvictCache ----
-                    # Pin an exact per-head budget instead of a ratio.
                     press.target_tokens_per_head = target_size
-                    cache = press.recompress_cache_sparse(
-                        model, cache, tokenizer, query_text, recent_text)
+                    cache = press.recompress_cache_sparse(model, cache, tokenizer, query_text, recent_text)
                 else:
-                    # ---- First compression: DynamicCache -> pruned EvictCache ----
                     press.compression_ratio = 1.0 - (target_size / cache_len)
-                    # Question-query reuse: capture the prompt's queries from THIS forward, so the
-                    # prompt is re-forwarded exactly once for the whole generation.
                     press.capture_question_query_hooks(model)
-                    cache = press.compress_cache_headwise(
-                        model, cache, tokenizer, query_text, recent_text)
+                    cache = press.compress_cache_headwise(model, cache, tokenizer, query_text, recent_text)
                     press.finalize_question_queries(model)
                     is_compressed = True
-                    original_forwards = patch_model_attention(model, require_flash_attn=False)
+                    original_forwards = patch_model_attention(model)
 
                 press._refinement_ids_override = None
                 compressed_cache_len = cache.get_seq_length()
                 n_compressions += 1
-                log(f"[queen] compression #{n_compressions} at step {i}: "
-                    f"kept {compressed_cache_len} tokens")
+                log(f"[queen] compression #{n_compressions} at step {i}: " f"kept {compressed_cache_len} tokens")
                 torch.cuda.empty_cache()
 
             next_input = tokens[:, -1:] if i == 0 else next_token.view(1, 1)
@@ -255,8 +249,6 @@ def generate(
             if log_every and i % log_every == 0:
                 log(f"[queen] {i + 1} tokens, cache={cache.get_seq_length()}")
                 if is_compressed:
-                    # The flattened view reallocates each step; without this the CUDA
-                    # allocator accumulates tens of GB of unusable free blocks.
                     torch.cuda.empty_cache()
     finally:
         if original_forwards is not None:

@@ -10,13 +10,19 @@ import triton
 import triton.language as tl
 
 
-# ─── Pass 1: LSE per (h, g, q) via tile-based online softmax ──────
 @triton.jit
 def _lse_kernel(
-    Q_ptr, K_ptr, starts_ptr, lens_ptr, LSE_ptr,
-    G: tl.constexpr, Qlen: tl.constexpr, D: tl.constexpr,
+    Q_ptr,
+    K_ptr,
+    starts_ptr,
+    lens_ptr,
+    LSE_ptr,
+    G: tl.constexpr,
+    Qlen: tl.constexpr,
+    D: tl.constexpr,
     scale,
-    BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     pid_h = tl.program_id(0)
     pid_g = tl.program_id(1)
@@ -29,7 +35,6 @@ def _lse_kernel(
     q_mask = q_offs < Qlen
     d_range = tl.arange(0, D)
 
-    # Q[h, g, q_offs, :]  → [BLOCK_Q, D]
     q_base = ((pid_h * G + pid_g) * Qlen + q_offs)[:, None] * D + d_range[None, :]
     Q_block = tl.load(Q_ptr + q_base, mask=q_mask[:, None], other=0.0)
 
@@ -45,16 +50,13 @@ def _lse_kernel(
     for kb in range(n_kblk):
         k_offs = kb * BLOCK_K + tl.arange(0, BLOCK_K)
         k_mask = k_offs < hlen
-        # K_flat[ks + k_offs, :] → [BLOCK_K, D]
         k_base = (ks + k_offs)[:, None] * D + d_range[None, :]
         K_block = tl.load(K_ptr + k_base, mask=k_mask[:, None], other=0.0)
-        # s = Q_block @ K_block^T  → [BLOCK_Q, BLOCK_K]
         s = tl.dot(Q_block, tl.trans(K_block), out_dtype=tl.float32) * scale
         s = tl.where(k_mask[None, :], s, -float("inf"))
         s = tl.where(q_mask[:, None], s, -float("inf"))
 
         m_new = tl.maximum(m, tl.max(s, axis=1))
-        # exp(s - m_new[:, None])
         s_exp = tl.exp(s - m_new[:, None])
         s_exp = tl.where(k_mask[None, :], s_exp, 0.0)
         s_exp = tl.where(q_mask[:, None], s_exp, 0.0)

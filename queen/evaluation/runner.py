@@ -60,6 +60,7 @@ class RunConfig:
     temperature: float = 0.6
     top_p: float = 0.95
     top_k: int = 20
+    compressed_sampling: str = "top_p_top_k"
     n_samples_per_problem: int = 0
 
     num_samples: int = 0
@@ -81,6 +82,10 @@ class RunConfig:
             raise ValueError(f"benchmark must be one of {ds.BENCHMARKS}, got {self.benchmark!r}")
         if self.method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, got {self.method!r}")
+        if self.compressed_sampling not in ("temperature", "top_p_top_k"):
+            raise ValueError(
+                f"compressed_sampling must be 'temperature' or 'top_p_top_k', got {self.compressed_sampling!r}"
+            )
         if not 0 <= self.shard_id < self.num_shards:
             raise ValueError(f"shard_id {self.shard_id} out of range for {self.num_shards} shards")
         for field_name, value in BENCHMARK_DEFAULTS[self.benchmark].items():
@@ -150,6 +155,7 @@ def run(cfg: RunConfig) -> Dict[str, Any]:
         temperature=cfg.temperature,
         top_p=cfg.top_p,
         top_k=cfg.top_k,
+        compressed_sampling=cfg.compressed_sampling,
     )
 
     for sample, draw in tqdm(todo, desc=f"{cfg.benchmark}/{cfg.method}"):

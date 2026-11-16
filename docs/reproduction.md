@@ -24,7 +24,9 @@ The default budget is `target_size=2048` (per KV head); override with `--target_
 Generation length and samples per problem default to the paper's per-benchmark protocol
 (AIME: 32K tokens, 8 samples; MATH500: 16K, 1; LiveCodeBench: 16K, 1). All generations
 use temperature 0.6, and the cache is compressed back to the budget every 256 decoded
-tokens. Pass the flags only to deviate.
+tokens. QueEn also applies top-k 20 and top-p 0.95, the same settings as the Full-KV
+baseline; `--compressed_sampling temperature` samples from the temperature-scaled
+distribution alone. Pass the flags only to deviate.
 
 ## Accuracy vs. budget
 

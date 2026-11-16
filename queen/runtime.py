@@ -18,9 +18,10 @@ After the first compression the model runs on a flattened, per-head-variable-len
 cache, so attention is swapped to the varlen FlashAttention kernel for the rest of the
 sequence and restored on exit.
 
-Sampling on the compressed path is temperature-only multinomial (`softmax(logits / T)`),
-with no top-p/top-k. The uncompressed Full-KV baseline uses `model.generate` with the
-model-card sampling settings.
+Sampling on the compressed path applies temperature, then the model-card top-k and top-p
+filters (`compressed_sampling="top_p_top_k"`, the default), the same settings the
+uncompressed Full-KV baseline uses through `model.generate`.
+`compressed_sampling="temperature"` samples from `softmax(logits / T)` alone.
 """
 
 from __future__ import annotations
@@ -53,9 +54,10 @@ METHODS = ("queen", "fullkv")
 class GenerationConfig:
     """Decoding settings.
 
-    `temperature` drives the compressed path (temperature-only multinomial sampling).
-    `top_p` / `top_k` / `min_p` apply only to the Full-KV baseline, which delegates to
-    `model.generate`.
+    With `compressed_sampling="top_p_top_k"` (the default) the compressed path applies
+    `temperature`, then `top_k`, then `top_p`; with `"temperature"` it samples from
+    `softmax(logits / T)` alone. `top_p` / `top_k` / `min_p` always apply to the Full-KV
+    baseline, which delegates to `model.generate`.
     """
 
     max_new_tokens: int = 32000
@@ -63,6 +65,7 @@ class GenerationConfig:
     top_p: float = 0.95
     top_k: int = 20
     min_p: float = 0.0
+    compressed_sampling: str = "top_p_top_k"
 
 
 @dataclass
@@ -124,6 +127,24 @@ def _sample(logits: torch.Tensor, temperature: float) -> torch.Tensor:
         return logits.argmax(dim=-1, keepdim=True)
     probs = torch.softmax(logits / temperature, dim=-1)
     return torch.multinomial(probs, num_samples=1)
+
+
+def _sample_top_p_top_k(logits: torch.Tensor, temperature: float, top_k: int, top_p: float) -> torch.Tensor:
+    """Temperature, then top-k, then top-p (nucleus) filtering, as `model.generate` orders them.
+
+    The default sampler of the compressed path (`compressed_sampling="top_p_top_k"`).
+    """
+    if temperature <= 0:
+        return logits.argmax(dim=-1, keepdim=True)
+    scaled = logits.float() / temperature
+    k = min(top_k, scaled.numel()) if top_k > 0 else scaled.numel()
+    values, indices = scaled.topk(k)
+    probs = torch.softmax(values, dim=-1)
+    if top_p < 1.0:
+        cumulative = probs.cumsum(dim=-1)
+        probs = torch.where(cumulative - probs < top_p, probs, torch.zeros_like(probs))
+        probs = probs / probs.sum()
+    return indices[torch.multinomial(probs, num_samples=1)]
 
 
 def _stop_ids(model) -> List[int]:
@@ -241,7 +262,10 @@ def generate(
                 cache_position=torch.tensor([cache.get_seq_length()], device=model.device),
                 num_logits_to_keep=1,
             )
-            next_token = _sample(outputs.logits[0, -1], cfg.temperature)
+            if cfg.compressed_sampling == "top_p_top_k":
+                next_token = _sample_top_p_top_k(outputs.logits[0, -1], cfg.temperature, cfg.top_k, cfg.top_p)
+            else:
+                next_token = _sample(outputs.logits[0, -1], cfg.temperature)
             generated_ids.append(int(next_token.item()))
             if generated_ids[-1] in stop_ids:
                 break

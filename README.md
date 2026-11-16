@@ -205,6 +205,7 @@ efficiency analysis, the ablations, and how to read the output files.
 | `--refinement_size` | `32` | Query refinement length `E` |
 | `--window_reuse_size` | `8` | Window-query pool size `S` |
 | `--max_new_tokens` | `0` | `0` = the benchmark's paper setting |
+| `--compressed_sampling` | `top_p_top_k` | QueEn's decoding: `top_p_top_k` applies `--temperature` (`0.6`), `--top_k` (`20`) and `--top_p` (`0.95`), the same settings as the Full-KV baseline; `temperature` samples from `softmax(logits / T)` alone |
 | `--n_samples_per_problem` | `0` | `0` = the benchmark's paper setting |
 | `--num_samples` / `--sample_ids` | all | Subset the benchmark |
 | `--shard_id` / `--num_shards` | `0 / 1` | Multi-GPU sharding |
